@@ -8,6 +8,11 @@ supabase>=2.7
 httpx>=0.27
 psycopg[binary]>=3.2
 boto3>=1.34
+# FastAPI 0.165 telemetry calls get_logger() positionally; opentelemetry-api
+# 1.46 made those kwargs keyword-only and every request (incl. /health) 500s.
+# Pin until FastAPI ships the keyword-arg fix (fastapi/fastapi#16871).
+opentelemetry-api>=1.44,<1.46
+opentelemetry-sdk>=1.44,<1.46
 # Record pass (Phase 2): decode any recording, CPU speaker diarization (no torch).
 numpy>=1.26
 imageio-ffmpeg>=0.5
