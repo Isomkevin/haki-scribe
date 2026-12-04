@@ -28,6 +28,7 @@ import { useLevel } from "@/hooks/use-capture-level";
 import { loadWorkspaceSettings, resolveCapturePreset } from "@/lib/workspace-settings";
 import { IMPORT_ACCEPT } from "@/lib/capture/import";
 import { BudgetMicGuide } from "./budget-mics";
+import { CallAudioPicker, type SharedCall } from "./call-audio-picker";
 import { isIosDevice } from "@/lib/capture/platform";
 
 export interface CaptureChoice {
@@ -35,6 +36,8 @@ export interface CaptureChoice {
   preset: RecordingPreset;
   presetChoice: RecordingPreset | "auto";
   inputId: string;
+  /** Virtual hearing on a computer: the shared call tab, recorded as its own track. */
+  call?: SharedCall | null;
 }
 
 const ROOM_ICONS: Record<RoomMode, ComponentType<{ className?: string }>> = {
@@ -93,6 +96,13 @@ export function CaptureSetup({
   const [inputs, setInputs] = useState<AudioInputInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
+  const [call, setCall] = useState<SharedCall | null>(null);
+  useEffect(() => {
+    if (roomMode !== "virtual" && call) {
+      call.stream.getTracks().forEach((t) => t.stop());
+      setCall(null);
+    }
+  }, [roomMode, call]);
   const level = useLevel(ready ? engine : null);
   const preset = resolveCapturePreset(roomMode, presetChoice);
 
@@ -167,6 +177,17 @@ export function CaptureSetup({
           })}
         </div>
       </section>
+
+      {roomMode === "virtual" ? (
+        <section>
+          <p className="text-xs font-semibold uppercase tracking-[0.14em] text-primary-foreground/60">
+            Call audio
+          </p>
+          <div className="mt-3">
+            <CallAudioPicker value={call} onChange={setCall} />
+          </div>
+        </section>
+      ) : null}
 
       <section>
         <p className="text-xs font-semibold uppercase tracking-[0.14em] text-primary-foreground/60">
@@ -258,7 +279,15 @@ export function CaptureSetup({
         variant="warm"
         className="h-16 w-full text-lg shadow-lg"
         disabled={!ready || starting}
-        onClick={() => onStart({ roomMode, preset, presetChoice, inputId })}
+        onClick={() =>
+          onStart({
+            roomMode,
+            preset,
+            presetChoice,
+            inputId,
+            call: roomMode === "virtual" ? call : null,
+          })
+        }
       >
         <Mic className="size-6" /> {starting ? "Starting…" : "Start recording"}
       </Button>

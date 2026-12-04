@@ -128,3 +128,17 @@ class MirrorRestoreTests(SessionRecordingTests):
         with mock.patch.object(rec.object_store, "configured", return_value=True):
             with self.assertRaises(rec.RecordingError):
                 rec.restore_from_mirror(self.session, "primary", f"sessions/{uuid.uuid4()}/primary/recording.wav")
+
+
+class CallCaptureManifestTests(unittest.TestCase):
+    def test_consent_and_source_are_kept_with_the_track(self):
+        from app.services.session_recordings import merge_capture
+
+        manifest = {"container": "webm", "preset": "standard", "room_mode": "virtual", "position": "call",
+                    "segment_sha256": ["a"], "consent": {"confirmed": True, "basis": "told_everyone", "at": 1},
+                    "source": {"kind": "call_audio", "surface": "browser", "label": "Microsoft Teams"}}
+        capture = merge_capture(None, "call", manifest, {"segments": 1, "path": "/secret"})
+        track = capture["tracks"]["call"]
+        self.assertEqual(track["consent"]["basis"], "told_everyone")
+        self.assertEqual(track["source"]["kind"], "call_audio")
+        self.assertNotIn("path", track["stored"])

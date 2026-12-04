@@ -36,6 +36,8 @@ export interface RecordingManifest {
   duration_ms: number;
   /** When recording began on the server's clock: lines room mics up with the primary. */
   started_at_server_ms: number;
+  source?: Record<string, unknown>;
+  consent?: Record<string, unknown>;
   segment_sha256: string[];
   gaps: StoredRecording["gaps"];
   device: Record<string, unknown>;
@@ -65,6 +67,8 @@ export function buildManifest(recording: StoredRecording, hashes: string[]): Rec
     position: recording.track,
     duration_ms: Math.round(recording.durationMs),
     started_at_server_ms: Math.round(recording.startedAt + (recording.clockOffsetMs ?? 0)),
+    ...(recording.source ? { source: recording.source } : {}),
+    ...(recording.consent ? { consent: recording.consent } : {}),
     segment_sha256: hashes,
     gaps: recording.gaps,
     device: recording.device,

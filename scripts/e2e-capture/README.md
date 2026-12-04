@@ -55,3 +55,12 @@ VITE_API_BASE_URL=http://127.0.0.1:8000 npx vite dev --port 3000
 python full_app_e2e.py four-speakers.wav     # 35 checks; screenshots e1…e11
 ```
 
+## 5. Capturing a virtual hearing from this computer
+
+```bash
+python serve_call.py <folder with call.wav>     # the remote voices, CORS, port 8200
+python call_capture_flow.py mic_pad.wav          # the advocate at the laptop as the mic
+```
+13 checks: notice step, sharing, the separate call track, stop sharing → gap + share again,
+consent and source stored, remote voices transcribed from the call track.
+

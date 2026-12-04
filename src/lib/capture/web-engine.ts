@@ -51,6 +51,10 @@ export interface CaptureStartOptions {
   clockOffsetMs?: number | undefined;
   /** Room mic only: the signed join link its recording uploads through. */
   joinToken?: string;
+  /** What feeds the track, when not just a microphone (e.g. shared call audio). */
+  source?: Record<string, unknown>;
+  /** The recording notice the person confirmed (call capture). */
+  consent?: Record<string, unknown>;
   /** Live caption socket URL; null records without live captions. */
   websocketUrl: string | null;
   onCaption: (segment: unknown) => void;
@@ -92,6 +96,13 @@ export class WebCaptureEngine {
   private levelListeners = new Set<(dbfs: number) => void>();
   private roomMode: RoomMode = "meeting";
   private deviceId: string | null = null;
+  /** True when recording a shared stream (call audio) rather than a microphone. */
+  private external = false;
+  /** External source ended; paused until the person shares again. */
+  private awaitingSource = false;
+  private mixSource: MediaStreamAudioSourceNode | null = null;
+  /** External sources only: the person stopped sharing. */
+  onSourceEnded: (() => void) | null = null;
 
   // recording state
   private options: CaptureStartOptions | null = null;
@@ -157,6 +168,46 @@ export class WebCaptureEngine {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: audioConstraints(roomMode, deviceId),
     });
+    this.external = false;
+    await this.buildGraph(stream);
+  }
+
+  /**
+   * Record a stream that is not a microphone, such as a shared call tab's audio. It
+   * cannot be re-opened without the person sharing again, so the watchdog only marks
+   * gaps and reports the end through `onSourceEnded`.
+   */
+  async prepareFromStream(stream: MediaStream, roomMode: RoomMode): Promise<void> {
+    if (this.recording) throw new Error("Cannot change the source while recording");
+    await this.closeInput();
+    this.roomMode = roomMode;
+    this.deviceId = null;
+    this.external = true;
+    await this.buildGraph(stream);
+  }
+
+  /** After the person shares the call again: continue the same recording from the new stream. */
+  replaceExternalStream(stream: MediaStream) {
+    if (!this.external) throw new Error("Only an external source can be replaced");
+    this.attachStream(stream);
+    this.awaitingSource = false;
+    void this.context?.resume().catch(() => undefined);
+  }
+
+  /**
+   * Mix another stream (the call audio) into live captions and this recording, next to
+   * the microphone. Calling again replaces the previous one; null removes it.
+   */
+  mixIn(stream: MediaStream | null) {
+    this.mixSource?.disconnect();
+    this.mixSource = null;
+    if (!stream || !this.context || !this.node) return;
+    this.mixSource = this.context.createMediaStreamSource(stream);
+    this.mixSource.connect(this.node);
+    if (this.recordTap) this.mixSource.connect(this.recordTap);
+  }
+
+  private async buildGraph(stream: MediaStream) {
     // Capture at the device's native rate and resample ourselves: requesting a rate
     // the hardware doesn't run at fails or is ignored on several platforms.
     this.context = new AudioContext({ latencyHint: "interactive" });
@@ -189,6 +240,16 @@ export class WebCaptureEngine {
     this.source.connect(this.node);
     if (this.recordTap) this.source.connect(this.recordTap);
     stream.getAudioTracks()[0]?.addEventListener("ended", () => {
+      if (this.external) {
+        if (this.stream !== stream) return; // replaced already
+        // No audio until the person shares again: pause the graph so the missing time is a
+        // real gap in this track (as with a locked phone), and alignment stays exact.
+        this.recordGapStart("call audio sharing stopped");
+        this.awaitingSource = true;
+        void this.context?.suspend().catch(() => undefined);
+        this.onSourceEnded?.();
+        return;
+      }
       this.recordGapStart("microphone stopped");
       void this.reacquire();
     });
@@ -199,7 +260,7 @@ export class WebCaptureEngine {
    * unplugged mic). The worklet, live link and kept recording all continue.
    */
   private async reacquire() {
-    if (!this.recording || this.reacquiring) return;
+    if (!this.recording || this.reacquiring || this.external) return;
     // Browsers refuse the mic to hidden pages; this runs again when the page is visible.
     if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
     this.reacquiring = true;
@@ -281,6 +342,8 @@ export class WebCaptureEngine {
       durationMs: 0,
       segmentCount: 0,
       gaps: [],
+      ...(options.source ? { source: options.source } : {}),
+      ...(options.consent ? { consent: options.consent } : {}),
       device: {
         engine: "web",
         label: track?.label ?? "",
@@ -374,6 +437,8 @@ export class WebCaptureEngine {
 
   private async closeInput() {
     this.node?.port.close();
+    this.mixSource?.disconnect();
+    this.mixSource = null;
     this.source?.disconnect();
     this.node?.disconnect();
     this.sink?.disconnect();
@@ -505,7 +570,7 @@ export class WebCaptureEngine {
 
   private async handleVisibility() {
     if (document.visibilityState !== "visible") return;
-    if (this.context && this.context.state !== "running")
+    if (this.context && this.context.state !== "running" && !this.awaitingSource)
       await this.context.resume().catch(() => undefined);
     if (this.recording) await this.reacquire();
     if (this.recording && !this.wakeLock) await this.acquireWakeLock();

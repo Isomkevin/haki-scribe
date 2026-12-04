@@ -133,7 +133,7 @@ POSITION_ROLES = {"bench": "judge", "witness": "witness", "counsel_applicant": "
                   "counsel_respondent": "counsel_respondent"}
 POSITION_LABELS = {"bench": "Bench", "witness": "Witness box", "counsel_applicant": "Counsel for the Applicant",
                    "counsel_respondent": "Counsel for the Respondent", "gallery": "Gallery", "client": "Client side",
-                   "table": "Table"}
+                   "table": "Table", "call": "call audio"}
 POSITION_WEIGHT = 3.0
 
 

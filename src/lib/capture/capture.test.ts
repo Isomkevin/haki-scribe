@@ -297,3 +297,35 @@ describe("room mics", async () => {
     expect(new Set(positionsForRoom("courtroom")).size).toBe(7);
   });
 });
+
+describe("capturing a call from this computer", async () => {
+  const { callCaptureSupport, describeCall } = await import("./call-audio");
+  const media = { getDisplayMedia: () => Promise.reject(new Error("x")) };
+  it("is offered on desktop Chrome and Edge only", () => {
+    const chrome =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+    const edge = chrome + " Edg/131.0";
+    const firefox = "Mozilla/5.0 (Windows NT 10.0; rv:133.0) Gecko/20100101 Firefox/133.0";
+    const android =
+      "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+    const ipad =
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15";
+    expect(callCaptureSupport({ userAgent: chrome, mediaDevices: media }).supported).toBe(true);
+    expect(callCaptureSupport({ userAgent: edge, mediaDevices: media }).supported).toBe(true);
+    expect(callCaptureSupport({ userAgent: firefox, mediaDevices: media }).supported).toBe(false);
+    expect(callCaptureSupport({ userAgent: android, mediaDevices: media }).reason).toMatch(
+      /laptop/,
+    );
+    expect(
+      callCaptureSupport({ userAgent: ipad, maxTouchPoints: 5, mediaDevices: media }).supported,
+    ).toBe(false);
+    expect(callCaptureSupport({ userAgent: chrome, mediaDevices: {} }).supported).toBe(false);
+  });
+  it("names the platform from the shared tab", () => {
+    expect(describeCall("Meeting with Wanjiru | Microsoft Teams")).toBe("Microsoft Teams");
+    expect(describeCall("Zoom Meeting")).toBe("Zoom");
+    expect(describeCall("Meet - abc-defg-hij")).toBe("Google Meet");
+    expect(describeCall("meet.google.com/abc")).toBe("Google Meet");
+    expect(describeCall("web-contents-media-stream://6:8")).toBe("the call");
+  });
+});

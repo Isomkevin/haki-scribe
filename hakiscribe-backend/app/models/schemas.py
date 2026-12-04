@@ -83,6 +83,11 @@ class RecordingManifest(BaseModel):
     gaps: list[CaptureGap] = []
     device: dict[str, Any] = {}  # input label/kind, user agent / platform, engine
     processing: dict[str, Any] = {}  # echoCancellation / noiseSuppression / autoGainControl as applied
+    # Recording notice the user confirmed before capturing a call:
+    # {"confirmed": true, "basis": "told_everyone" | "court_leave", "at": <ms>, "notice": "..."}
+    consent: Optional[dict[str, Any]] = None
+    # What fed this track: {"kind": "microphone"} or {"kind": "call_audio", "surface": "browser", "label": "..."}
+    source: Optional[dict[str, Any]] = None
 
 
 class RecordPassRequest(BaseModel):

@@ -520,3 +520,53 @@ Connector dialog fields now have labels bound to their inputs (and help text as 
 - Run migration `007_haki_kv.sql`. Optional: Keystone env vars or connector; Keystone webhook.
 - All active phases (1, 1.1, 2, 4, 5) are done. Deferred: **Phase 3 — native app (Capacitor)**,
   until adoption justifies it. Keystone goes live by connecting it; no code change.
+
+## 16. Virtual meetings: capture the call from this computer (4 Dec 2026)
+
+Kenyan courts sit mostly on Teams, sometimes Zoom or Google Meet, and firms meet clients
+on all three. A live bot is not the first answer: the Supreme Court's virtual-hearings page
+says recording of proceedings is strictly prohibited, a bot must be admitted by the host,
+and Teams media bots need Windows servers. So HakiScribe records the call where the person
+already is: their own laptop.
+
+### 16.1 How it works
+- Set up the room → **Virtual hearing** (desktop Chrome or Edge). Before anything is shared
+  the person confirms the basis: *everyone on the call knows it is being recorded* (client
+  calls, mediations, arbitrations, meetings) or *the court has given leave to record this
+  sitting*. A ready-made notice can be copied into the meeting chat.
+- **Choose the call's tab** opens the browser's share picker; the person picks the
+  Teams / Zoom / Meet tab with "Also share tab audio". The picture is never recorded
+  (1 frame/s, discarded). No bot joins and nothing is installed.
+- Two tracks are kept: `primary` = microphone + call mixed (also feeds live captions), and
+  `call` = the call alone (`source: {kind: "call_audio"}`, with the confirmed `consent`).
+  The record pass aligns them (same device clock; cross-correlation confirms) and
+  transcribes each passage from the cleaner track: remote speakers from `call`, the person
+  at this laptop from the microphone.
+- If sharing stops (Chrome's "Stop sharing" bar, the tab closed), the microphone keeps
+  recording, the call track pauses and marks a gap, and **Share the call again** resumes it.
+- Phones and tablets cannot capture another app's call audio; there HakiScribe says so and
+  the phone can still listen to the speaker. Firefox and Safari cannot share tab audio.
+- Headphones are recommended so the microphone does not hear the call a second time.
+
+### 16.2 Code
+`src/lib/capture/call-audio.ts` (support check, picker, notice), `call-audio-picker.tsx`
+(notice step, meter), `WebCaptureEngine.prepareFromStream / mixIn / replaceExternalStream`
+(external sources pause the graph when they end, so gaps are exact), recording screen
+(call chip, share again; the call track uploads before the main one so the first record
+pass already uses it). Manifest: `consent`, `source` (stored with the track).
+
+### 16.3 Verification
+Browser E2E `scripts/e2e-capture/call_capture_flow.py`: **13/13** — notice required before
+sharing; call shared; recording shows it; sharing stopped → mic continues, gap of 3.3 s
+marked on the call track only; share again resumes; two tracks kept with source and consent;
+call track aligned (35 ms); 9 remote passages transcribed from the call track and the
+advocate's from the microphone. Chrome's own tab picker cannot run headless in CI (tab
+capture needs a real display), so the test stands in for the picker by returning the
+stream Chrome would; everything after it is the real app.
+
+### 16.4 Next, if demand appears
+Live bots: Zoom first (Meeting SDK, Linux, raw audio, host admits it); Teams via a Windows
+media bot or a vendor (audio then passes through a third party: a privilege question);
+Google Meet last. For court sittings the strongest version is the Judiciary recording its
+own sessions.
+

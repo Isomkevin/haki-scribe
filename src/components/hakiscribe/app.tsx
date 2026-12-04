@@ -25,6 +25,7 @@ import {
   MessageSquare,
   Mic,
   Moon,
+  MonitorUp,
   QrCode,
   NotebookPen,
   Radio,
@@ -94,10 +95,12 @@ import {
   roomMicPositionLabel,
 } from "@/lib/hakiscribe";
 import { canVibrate, WebCaptureEngine, type LiveStatus } from "@/lib/capture/web-engine";
-import { RECORDING_PRESETS, type RecordingPreset } from "@/lib/capture/presets";
+import { RECORDING_PRESETS, type MicPosition, type RecordingPreset } from "@/lib/capture/presets";
 import { assembleBlob, type CaptureGap } from "@/lib/capture/segment-store";
 import { importRecordingFile } from "@/lib/capture/import";
-import { uploadAllowed, uploadPending } from "@/lib/capture/uploader";
+import { finishTrack, uploadAllowed, uploadPending } from "@/lib/capture/uploader";
+import { CallAudioError, pickCallAudio, stopStream } from "@/lib/capture/call-audio";
+import type { SharedCall } from "./call-audio-picker";
 import { CaptureSetup, LevelMeter, type CaptureChoice } from "./capture-setup";
 import { PendingRecordingBanner } from "./pending-recording";
 import { useLevel } from "@/hooks/use-capture-level";
@@ -1561,13 +1564,73 @@ function RecordingScreen({
     };
   }, [session.id, session.source, started]);
 
+  // Virtual hearing on a computer: the shared call tab, recorded as its own "call" track.
+  const callEngine = useRef<WebCaptureEngine | null>(null);
+  const sharedCall = useRef<SharedCall | null>(null);
+  const [callState, setCallState] = useState<"none" | "live" | "lost">("none");
+  const callStopping = useRef(false);
+  const [callLabel, setCallLabel] = useState("");
+
   useEffect(
     () => () => {
       stopping.current = true;
       void engine?.dispose();
+      void callEngine.current?.dispose();
+      stopStream(sharedCall.current?.stream);
     },
     [engine],
   );
+
+  const startCallTrack = async (call: SharedCall, preset: RecordingPreset, clockOffsetMs: number | undefined) => {
+    if (!engine) return;
+    sharedCall.current = call;
+    const recorder = new WebCaptureEngine();
+    recorder.onSourceEnded = () => {
+      if (callStopping.current) return;
+      engine.mixIn(null);
+      setCallState("lost");
+      toast.warning("Call audio stopped being shared. Your microphone is still recording. Share the call again to continue.", {
+        duration: Infinity,
+        action: { label: "OK", onClick: () => undefined },
+      });
+    };
+    await recorder.prepareFromStream(call.stream, "virtual");
+    await recorder.start({
+      sessionId: session.id,
+      preset,
+      position: "call" as MicPosition,
+      track: "call",
+      clockOffsetMs,
+      websocketUrl: null,
+      onCaption: () => undefined,
+      source: { ...call.source },
+      consent: { ...call.consent },
+      onSegmentStored: (index) => {
+        if ((index + 1) % 6 === 0 && uploadAllowed({ preset }))
+          void uploadPending(sessionRecordingApi, session.id, "call").catch(() => undefined);
+      },
+    });
+    callEngine.current = recorder;
+    setCallLabel(call.source.label);
+    setCallState("live");
+  };
+
+  const shareCallAgain = async () => {
+    try {
+      const { stream, source } = await pickCallAudio();
+      const previous = sharedCall.current;
+      sharedCall.current = previous ? { ...previous, stream, source } : null;
+      engine?.mixIn(stream);
+      callEngine.current?.replaceExternalStream(stream);
+      stopStream(previous?.stream);
+      setCallLabel(source.label);
+      setCallState("live");
+      toast.success("Call audio is being recorded again. The missing time is marked.");
+    } catch (caught) {
+      if (!(caught instanceof CallAudioError && caught.reason === "cancelled"))
+        toast.error(caught instanceof Error ? caught.message : "The call could not be shared.");
+    }
+  };
 
   const backgroundUpload = async (preset: RecordingPreset) => {
     if (uploading.current || !uploadAllowed({ preset })) return;
@@ -1599,11 +1662,17 @@ function RecordingScreen({
       clockSync.catch(() => undefined),
       new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 800)),
     ]);
+    const call = choice.roomMode === "virtual" ? choice.call ?? null : null;
+    // The call is mixed into live captions and the main recording, and also kept alone.
+    if (call) engine.mixIn(call.stream);
     try {
       await engine.start({
         sessionId: session.id,
         preset: choice.preset,
         clockOffsetMs,
+        ...(call
+          ? { source: { kind: "microphone_and_call", call: call.source.label }, consent: { ...call.consent } }
+          : {}),
         websocketUrl: liveUrl,
         onCaption: (segment) => setCaptions((current) => [...current, segment as TranscriptSegment]),
         onLiveStatus: setLiveStatus,
@@ -1628,6 +1697,12 @@ function RecordingScreen({
           if ((index + 1) % 6 === 0) void backgroundUpload(choice.preset);
         },
       });
+      if (call) {
+        await startCallTrack(call, choice.preset, clockOffsetMs).catch((caught: unknown) => {
+          console.error("[capture] call track failed", caught);
+          toast.warning("The call is in your recording, but its separate clean track could not start.");
+        });
+      }
       startedAt.current = Date.now();
       setElapsed(0);
       setCapturePreset(choice.preset);
@@ -1678,6 +1753,9 @@ function RecordingScreen({
     stopping.current = true;
     // Drains live captions and writes the last kept segment before returning.
     const kept = engine ? await engine.stop().catch(() => null) : null;
+    callStopping.current = true;
+    const callKept = callEngine.current ? await callEngine.current.stop().catch(() => null) : null;
+    stopStream(sharedCall.current?.stream);
     if (kept) notifyCaptureChanged();
     if (activeRoomMics.length) {
       // Room-mic phones see this on their next check (within seconds), stop and send.
@@ -1734,6 +1812,8 @@ function RecordingScreen({
       } else {
         detail = await hakiApi.getSession(session.id);
       }
+      // The call track goes first, so the record pass that the main upload starts can use it.
+      if (callKept) await finishTrack(sessionRecordingApi, session.id, callKept.track).catch(() => undefined);
       if (kept && (await uploadKeptRecording(session.id, kept.track))) {
         detail = await hakiApi.getSession(session.id).catch(() => detail);
       }
@@ -1880,7 +1960,26 @@ function RecordingScreen({
                 </span>
               ) : null}
             </Button>
-          </div>
+          
+            {callState !== "none" ? (
+              callState === "live" ? (
+                <span
+                  title={`Recording ${callLabel || "the call"} as its own track`}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-md border border-primary-foreground/20 bg-primary-foreground/10 px-3 text-xs"
+                >
+                  <MonitorUp className="size-3.5" /> Call audio on
+                </span>
+              ) : (
+                <Button
+                  variant="warm"
+                  size="sm"
+                  onClick={() => void shareCallAgain()}
+                >
+                  <MonitorUp /> Share the call again
+                </Button>
+              )
+            ) : null}
+</div>
         ) : null}
         {engine ? (
           <RoomMicsSheet

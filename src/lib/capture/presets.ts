@@ -107,7 +107,7 @@ export const ROOM_MODES: Record<RoomMode, RoomModeInfo> = {
   virtual: {
     id: "virtual",
     label: "Virtual hearing",
-    description: "Call audio plays from this device.",
+    description: "A call on Teams, Zoom or Meet.",
     defaultPreset: "standard",
     echoCancellation: true,
   },

@@ -43,6 +43,10 @@ export interface StoredRecording {
   clockOffsetMs?: number;
   /** Set on a room mic: the signed join link this recording uploads through. */
   joinToken?: string;
+  /** What fed the track, when not only a microphone (shared call audio). */
+  source?: Record<string, unknown>;
+  /** The recording notice confirmed before a call was captured. */
+  consent?: Record<string, unknown>;
   durationMs: number;
   segmentCount: number;
   gaps: CaptureGap[];
