@@ -37,6 +37,7 @@ from app.routers import (
     court_webhooks,
     demo,
     hakichain_webhooks,
+    keystone_webhooks,
     hearings,
     integrations,
     internal,
@@ -67,9 +68,14 @@ async def lifespan(_app: FastAPI):
     ):
         worker = hearing_jobs.JobWorker()
         worker.start()
+    from app.services import platform_sync
+
+    platform_worker = platform_sync.Worker()
+    platform_worker.start()
     try:
         yield
     finally:
+        await platform_worker.stop()
         if worker is not None:
             await worker.stop()
         task.cancel()
@@ -123,6 +129,7 @@ app.include_router(internal.router, prefix="/internal", tags=["internal"])
 app.include_router(court_webhooks.router, prefix="/webhooks", tags=["court-webhooks"])
 # HakiChain → HakiScribe signed event bus (Phase 2).
 app.include_router(hakichain_webhooks.router, prefix="/webhooks", tags=["hakichain-webhooks"])
+app.include_router(keystone_webhooks.router, prefix="/webhooks", tags=["keystone-webhooks"])
 # Connectors + HakiChain pull/link APIs (needed in production for WorkSpace bridge).
 app.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 
@@ -147,6 +154,52 @@ if not production_auth_enabled_flag:
 @app.get("/")
 def root():
     return {"service": "HakiScribe", "status": "ok", "docs": "/docs"}
+
+
+@app.get("/health/capture")
+def capture_health():
+    """Everything recording depends on, for operators (no secrets, no session data)."""
+    import shutil
+
+    from app.integrations import hakichain_client
+    from app.services import anchoring, audio_decode, diarization, kv_store, object_store, platform_sync, recording_store
+
+    root = recording_store.root().resolve()
+    while not root.exists() and root != root.parent:
+        root = root.parent
+    try:
+        usage = shutil.disk_usage(root)
+        disk = {"free_gb": round(usage.free / 1e9, 1), "total_gb": round(usage.total / 1e9, 1)}
+    except OSError:
+        disk = None
+    jobs = kv_store.list_prefix("job:")
+    failing = [j for j in jobs.values() if j.get("attempts")]
+    checks = {
+        "ffmpeg": bool(audio_decode.ffmpeg_exe()),
+        "diarization": diarization.status(),
+        "recordings_volume": {"path_set": bool(os.environ.get("HAKISCRIBE_RECORDINGS_DIR")), "disk": disk},
+        "s3_mirror": object_store.configured(),
+        "shared_state": kv_store.backend(),
+        "room_mic_links": bool(os.environ.get("HAKISCRIBE_JOIN_SECRET") or os.environ.get("BACKEND_INTERNAL_SECRET")),
+        "connectors": {"hakichain": hakichain_client.configured(), "keystone": anchoring.configured()},
+        "platform_outbox": {"queued": len(jobs), "retrying": len(failing),
+                            "oldest_error": (failing[0].get("last_error") if failing else None)},
+    }
+    problems = []
+    if not checks["ffmpeg"]:
+        problems.append("ffmpeg missing: FLAC archives and imported phone recordings cannot be decoded")
+    if not checks["diarization"].get("available"):
+        problems.append("speaker separation unavailable: " + str(checks["diarization"].get("reason")))
+    if disk and disk["free_gb"] < 5:
+        problems.append(f"recordings volume nearly full ({disk['free_gb']} GB free)")
+    if not checks["room_mic_links"]:
+        problems.append("HAKISCRIBE_JOIN_SECRET not set: room-mic links break on restart")
+    if production_auth_enabled_flag and checks["shared_state"] != "supabase":
+        problems.append("shared state is not in Supabase: room-mic status and sync queue are per instance")
+    if failing:
+        problems.append(f"{len(failing)} platform sync job(s) retrying")
+    return {"status": "ok" if not problems else "degraded", "problems": problems, "checks": checks,
+            "worker_interval_s": platform_sync.Worker().interval_s}
 
 
 @app.get("/health")

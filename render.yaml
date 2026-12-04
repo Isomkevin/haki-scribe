@@ -36,6 +36,15 @@ services:
       # Signs room-mic join links (QR). Generated once; rotating it invalidates open links.
       - key: HAKISCRIBE_JOIN_SECRET
         generateValue: true
+      # Optional: Keystone anchoring (or set it up in Settings → Connectors). Unset = standalone.
+      - key: KEYSTONE_API_URL
+        sync: false
+      - key: KEYSTONE_API_KEY
+        sync: false
+      - key: KEYSTONE_WEB_URL
+        sync: false
+      - key: KEYSTONE_WEBHOOK_SECRET
+        sync: false
       - key: HAKISCRIBE_RECORD_PASS_CONCURRENCY
         value: "4"
       - key: HAKISCRIBE_DIARIZATION_THREADS

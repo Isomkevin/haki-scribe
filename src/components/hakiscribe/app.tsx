@@ -110,6 +110,7 @@ import {
 import { ListenButton, RecordPassBanner, RecordPassScreen } from "./record-pass";
 import { RoomMicsSheet } from "./room-mics";
 import { DarkRecordingScreen } from "./dark-screen";
+import { PlatformPanel } from "./platform-panel";
 import { useRoomMics } from "@/hooks/use-room-mics";
 import { syncClock } from "@/lib/capture/clock";
 import { recordPassActive } from "@/hooks/use-record-pass";
@@ -2502,11 +2503,14 @@ function ActionWorkspace({
         )}
       </div>
       {tab === "record" ? (
-        <TranscriptPanel
-          transcript={session.transcript}
-          actions={visibleActions}
-          highlightId={highlightId}
-        />
+        <>
+          <PlatformPanel sessionId={session.id} />
+          <TranscriptPanel
+            transcript={session.transcript}
+            actions={visibleActions}
+            highlightId={highlightId}
+          />
+        </>
       ) : tab === "results" && results.length ? (
         <>
           <ResultsList results={results} sessionId={session.id} />

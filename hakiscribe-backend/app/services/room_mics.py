@@ -8,7 +8,7 @@ else — a clerk's or colleague's phone gets a microphone, not access to the mat
 
 Registry: each issued mic is recorded on the session (`capture.room_mics`) so the
 owner sees who joined and can revoke a mic. Presence (last seen, segments) is
-kept in memory for the live status dots only.
+kept in the shared kv_store for the live status dots only.
 """
 
 from __future__ import annotations
@@ -177,11 +177,15 @@ def active_count(capture: Optional[dict[str, Any]]) -> int:
     return sum(1 for e in registry(capture).values() if not e.get("revoked"))
 
 
-def join_url(join_base: str, token: str) -> str:
+def app_url(join_base: str, path: str) -> str:
     parsed = urlparse(join_base or "")
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise JoinError("join_base must be the app's http(s) origin")
-    return f"{parsed.scheme}://{parsed.netloc}/join/{token}"
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def join_url(join_base: str, token: str) -> str:
+    return app_url(join_base, f"/join/{token}")
 
 
 def qr_svg(text: str) -> str:
@@ -196,21 +200,79 @@ def qr_svg(text: str) -> str:
 # Presence (in memory; only drives the owner's status dots)
 # ---------------------------------------------------------------------------
 
-_presence: dict[str, dict[str, Any]] = {}
 _TRACK_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+_PRESENCE_TTL_S = 6 * 3600
 
 
 def touch(nonce: str, **fields: Any) -> None:
-    entry = _presence.setdefault(nonce, {})
-    entry.update(fields)
-    entry["last_seen_ms"] = int(time.time() * 1000)
+    """Shared across instances (kv_store), so any server can answer the owner's list."""
+    from app.services import kv_store
+
+    kv_store.update(f"presence:{nonce}", {**fields, "last_seen_ms": int(time.time() * 1000)}, _PRESENCE_TTL_S)
 
 
 def presence(nonce: str) -> dict[str, Any]:
-    entry = dict(_presence.get(nonce) or {})
+    from app.services import kv_store
+
+    entry = dict(kv_store.get(f"presence:{nonce}") or {})
     seen = entry.get("last_seen_ms")
     entry["online"] = bool(seen and time.time() * 1000 - seen < 20_000)
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Short join codes: for a phone that cannot scan (old camera, cracked lens, no QR app).
+# Typed at <app>/j as e.g. "K7M 2QX". 31^6 ≈ 887 million codes, each live only while
+# its mic is, and lookups are rate-limited per client.
+# ---------------------------------------------------------------------------
+
+CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"  # no 0/O, 1/I/L
+CODE_LENGTH = 6
+_code_attempts: dict[str, list[float]] = {}
+CODE_LOOKUPS_PER_MINUTE = 20
+
+
+def normalise_code(text: str) -> str:
+    return re.sub(r"[^0-9A-Za-z]", "", text or "").upper()
+
+
+def issue_code(token: str, expires_at_s: int) -> str:
+    from app.services import kv_store
+
+    ttl = max(60, expires_at_s - time.time())
+    for _ in range(8):
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+        if kv_store.get(f"joincode:{code}") is None:
+            kv_store.put(f"joincode:{code}", {"token": token}, ttl)
+            return code
+    raise JoinError("Could not make a join code; try again")
+
+
+def resolve_code(code: str, client: str = "anon") -> Optional[str]:
+    from app.services import kv_store
+
+    now = time.time()
+    recent = [t for t in _code_attempts.get(client, []) if now - t < 60]
+    if len(recent) >= CODE_LOOKUPS_PER_MINUTE:
+        raise JoinError("Too many tries. Wait a minute and check the code.")
+    recent.append(now)
+    _code_attempts[client] = recent
+    code = normalise_code(code)
+    if len(code) != CODE_LENGTH or any(ch not in CODE_ALPHABET for ch in code):
+        return None
+    item = kv_store.get(f"joincode:{code}")
+    return (item or {}).get("token")
+
+
+def drop_code(code: Optional[str]) -> None:
+    from app.services import kv_store
+
+    if code:
+        kv_store.delete(f"joincode:{normalise_code(code)}")
+
+
+def format_code(code: str) -> str:
+    return f"{code[:3]} {code[3:]}" if len(code) == CODE_LENGTH else code
 
 
 def public_entry(entry: dict[str, Any], capture: Optional[dict[str, Any]]) -> dict[str, Any]:

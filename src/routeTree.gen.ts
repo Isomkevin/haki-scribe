@@ -14,6 +14,7 @@ import { Route as AboutRouteImport } from './routes/about'
 import { Route as ConnectorsRouteImport } from './routes/connectors'
 import { Route as ContactRouteImport } from './routes/contact'
 import { Route as ContactsRouteImport } from './routes/contacts'
+import { Route as JRouteImport } from './routes/j'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as NewRouteImport } from './routes/new'
 import { Route as OmiRouteImport } from './routes/omi'
@@ -50,6 +51,11 @@ const ContactRoute = ContactRouteImport.update({
 const ContactsRoute = ContactsRouteImport.update({
   id: '/contacts',
   path: '/contacts',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const JRoute = JRouteImport.update({
+  id: '/j',
+  path: '/j',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -121,6 +127,7 @@ export interface FileRoutesByFullPath {
   '/connectors': typeof ConnectorsRoute
   '/contact': typeof ContactRoute
   '/contacts': typeof ContactsRoute
+  '/j': typeof JRoute
   '/login': typeof LoginRoute
   '/new': typeof NewRoute
   '/omi': typeof OmiRoute
@@ -140,6 +147,7 @@ export interface FileRoutesByTo {
   '/connectors': typeof ConnectorsRoute
   '/contact': typeof ContactRoute
   '/contacts': typeof ContactsRoute
+  '/j': typeof JRoute
   '/login': typeof LoginRoute
   '/new': typeof NewRoute
   '/omi': typeof OmiRoute
@@ -160,6 +168,7 @@ export interface FileRoutesById {
   '/connectors': typeof ConnectorsRoute
   '/contact': typeof ContactRoute
   '/contacts': typeof ContactsRoute
+  '/j': typeof JRoute
   '/login': typeof LoginRoute
   '/new': typeof NewRoute
   '/omi': typeof OmiRoute
@@ -181,6 +190,7 @@ export interface FileRouteTypes {
     | '/connectors'
     | '/contact'
     | '/contacts'
+    | '/j'
     | '/login'
     | '/new'
     | '/omi'
@@ -200,6 +210,7 @@ export interface FileRouteTypes {
     | '/connectors'
     | '/contact'
     | '/contacts'
+    | '/j'
     | '/login'
     | '/new'
     | '/omi'
@@ -219,6 +230,7 @@ export interface FileRouteTypes {
     | '/connectors'
     | '/contact'
     | '/contacts'
+    | '/j'
     | '/login'
     | '/new'
     | '/omi'
@@ -239,6 +251,7 @@ export interface RootRouteChildren {
   ConnectorsRoute: typeof ConnectorsRoute
   ContactRoute: typeof ContactRoute
   ContactsRoute: typeof ContactsRoute
+  JRoute: typeof JRoute
   LoginRoute: typeof LoginRoute
   NewRoute: typeof NewRoute
   OmiRoute: typeof OmiRoute
@@ -288,6 +301,13 @@ declare module '@tanstack/react-router' {
       path: '/contacts'
       fullPath: '/contacts'
       preLoaderRoute: typeof ContactsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/j': {
+      id: '/j'
+      path: '/j'
+      fullPath: '/j'
+      preLoaderRoute: typeof JRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -383,6 +403,7 @@ const rootRouteChildren: RootRouteChildren = {
   ConnectorsRoute: ConnectorsRoute,
   ContactRoute: ContactRoute,
   ContactsRoute: ContactsRoute,
+  JRoute: JRoute,
   LoginRoute: LoginRoute,
   NewRoute: NewRoute,
   OmiRoute: OmiRoute,

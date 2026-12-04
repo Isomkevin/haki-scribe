@@ -261,6 +261,11 @@ async def hakichain_link_matter(body: HakiChainLinkMatterBody):
         hakichain_client_id=client_id,
         hakichain_workspace_id=workspace_id,
     )
+    # Sessions already recorded on this matter now have somewhere to go: file them.
+    from app.services import platform_sync
+
+    for session_id in (updated.session_ids if updated else []):
+        platform_sync.on_record_changed(platform_sync.PlatformRef(session_id))
     return {
         "ok": True,
         "matter": updated.model_dump(mode="json") if updated else None,

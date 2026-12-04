@@ -484,8 +484,12 @@ export function ConnectorsSection() {
           </DialogHeader>
           {dialogProvider?.fields.map((field: IntegrationField) => (
             <div key={field.id} className="grid gap-1.5">
-              <label className="text-sm font-medium">{field.label}</label>
+              <label htmlFor={`connector-field-${field.id}`} className="text-sm font-medium">
+                {field.label}
+              </label>
               <input
+                id={`connector-field-${field.id}`}
+                aria-describedby={field.help ? `connector-help-${field.id}` : undefined}
                 type={field.type}
                 placeholder={field.placeholder}
                 value={dialogValues[field.id] ?? ""}
@@ -493,7 +497,9 @@ export function ConnectorsSection() {
                 className="rounded-md border border-border bg-background px-3 py-2 text-sm outline-none focus:border-primary"
                 autoComplete="off"
               />
-              <p className="text-xs text-muted-foreground">{field.help}</p>
+              <p id={`connector-help-${field.id}`} className="text-xs text-muted-foreground">
+                {field.help}
+              </p>
             </div>
           ))}
           {dialogError ? (

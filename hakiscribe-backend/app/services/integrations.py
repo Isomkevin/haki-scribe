@@ -459,6 +459,55 @@ _PROVIDERS: list[dict[str, Any]] = [
         ],
     },
     {
+        "id": "keystone",
+        "name": "Keystone",
+        "group": "practice",
+        "what_it_does": "Anchor each recording's and record transcript's fingerprint on a public ledger, so anyone can later prove the record is unchanged.",
+        "capabilities": ["Anchor recordings", "Anchor record transcripts", "Public verification links"],
+        "fields": [
+            {
+                "id": "base_url",
+                "label": "Keystone API URL",
+                "type": "text",
+                "help": "Your Keystone API, self-hosted or hosted, e.g. https://keystone.example.com/api.",
+                "placeholder": "https://…/api",
+                "mask": False,
+            },
+            {
+                "id": "api_key",
+                "label": "Keystone API key",
+                "type": "password",
+                "help": "Keystone → Developers → API keys. Needs records:write and records:read.",
+                "placeholder": "ks_live_…",
+                "mask": True,
+            },
+            {
+                "id": "web_url",
+                "label": "Keystone web URL (optional)",
+                "type": "text",
+                "help": "Used for verification links, e.g. https://keystone.example.com.",
+                "placeholder": "https://…",
+                "mask": False,
+            },
+            {
+                "id": "anchor_target",
+                "label": "Ledger (optional)",
+                "type": "text",
+                "help": "Keystone adapter id such as stellar or base-sepolia. Blank uses your Keystone default.",
+                "placeholder": "stellar",
+                "mask": False,
+            },
+            {
+                "id": "webhook_secret",
+                "label": "Webhook secret (optional)",
+                "type": "password",
+                "help": "Point a Keystone webhook (record.anchored) at <HakiScribe API>/webhooks/keystone for instant updates. Without it HakiScribe checks every few minutes.",
+                "placeholder": "whsec_…",
+                "mask": True,
+            },
+        ],
+    },
+    {
         "id": "ambiguous",
         "name": "Ambiguous AI",
         "group": "practice",
@@ -564,6 +613,13 @@ _connections: dict[str, dict[str, Any]] = {}
 # Ask composer can route through the same OpenRouter (or OpenAI) config
 # used for detection and drafting — without pasting the key in the UI.
 _ENV_CREDENTIAL_FIELDS: dict[str, dict[str, str]] = {
+    "keystone": {
+        "base_url": "KEYSTONE_API_URL",
+        "api_key": "KEYSTONE_API_KEY",
+        "web_url": "KEYSTONE_WEB_URL",
+        "anchor_target": "KEYSTONE_ANCHOR_TARGET",
+        "webhook_secret": "KEYSTONE_WEBHOOK_SECRET",
+    },
     "openrouter": {"api_key": "OPENROUTER_API_KEY", "default_model": "ASK_MODEL"},
     "openai": {"api_key": "OPENAI_API_KEY"},
     "intron": {"api_key": "INTRON_API_KEY"},
@@ -606,6 +662,8 @@ def _env_creds(provider_id: str) -> Optional[dict[str, str]]:
     if provider_id in {"intron", "groq", "ambiguous", "nebius", "tavily"} and not creds.get("api_key"):
         return None
     if provider_id == "nvidia_nim" and not (creds.get("llm_endpoint") or creds.get("asr_endpoint")):
+        return None
+    if provider_id == "keystone" and not (creds.get("api_key") and creds.get("base_url")):
         return None
     return creds or None
 
@@ -1167,6 +1225,20 @@ async def _verify_hakichain(creds: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "error": None, "account": result.get("account")}
 
 
+async def _verify_keystone(creds: dict[str, Any]) -> dict[str, Any]:
+    from app.services import anchoring
+
+    base, key = str(creds.get("base_url") or "").strip(), str(creds.get("api_key") or "").strip()
+    if not base or not key:
+        return {"ok": False, "error": "Add the Keystone API URL and an API key"}
+    try:
+        result = await anchoring.KeystoneProvider(base, key).check()
+    except anchoring.AnchorError as exc:
+        return {"ok": False, "error": str(exc)}
+    creds["account"] = str(result.get("account") or "Keystone")
+    return {"ok": True, "error": None, "account": result.get("account")}
+
+
 async def _verify_ambiguous(creds: dict[str, Any]) -> dict[str, Any]:
     key = creds.get("api_key", "")
     if not key:
@@ -1312,6 +1384,7 @@ _VERIFIERS = {
     "teams_graph": _verify_teams_graph,
     "zoom": _verify_zoom,
     "hakichain": _verify_hakichain,
+    "keystone": _verify_keystone,
     "ambiguous": _verify_ambiguous,
     "omi": _verify_omi,
 }

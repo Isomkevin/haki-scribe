@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Loader2, Plus, QrCode, Share2, Trash2 } from "lucide-react";
+import { Loader2, Plus, QrCode, Share2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -130,21 +130,12 @@ export function RoomMicsSheet({
               Scan with the camera on the phone at the {shown.position_label.toLowerCase()}. Keep it
               plugged in if the hearing is long.
             </p>
+            <CantScan mic={shown} />
             <div className="mt-3 flex justify-center gap-2">
               <Button size="sm" variant="quiet" onClick={() => void share(shown)}>
                 <Share2 /> Send link
               </Button>
-              <Button
-                size="sm"
-                variant="quiet"
-                onClick={() => {
-                  void navigator.clipboard
-                    .writeText(shown.join_url)
-                    .then(() => toast.success("Link copied"));
-                }}
-              >
-                <Copy /> Copy
-              </Button>
+
               <Button size="sm" variant="ghost" onClick={() => setShown(null)}>
                 Done
               </Button>
@@ -235,5 +226,61 @@ export function RoomMicsSheet({
         </div>
       </SheetContent>
     </Sheet>
+  );
+}
+
+/** For a phone that cannot scan: tap the link to copy it, or type the short code. */
+function CantScan({ mic }: { mic: RoomMic }) {
+  const [copied, setCopied] = useState<"link" | "code" | null>(null);
+  const copy = async (text: string, what: "link" | "code") => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Older browsers and non-secure pages: select-and-copy fallback.
+      const area = document.createElement("textarea");
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    setCopied(what);
+    toast.success(
+      what === "link" ? "Link copied. Paste it into a message to that phone." : "Code copied",
+    );
+    window.setTimeout(() => setCopied(null), 2500);
+  };
+  const codeHost = mic.code_url?.replace(/^https?:\/\//, "");
+  return (
+    <div className="mt-4 rounded-lg border border-border bg-muted/40 p-3 text-left">
+      <p className="text-xs font-semibold">Phone can&apos;t scan?</p>
+      <button
+        type="button"
+        onClick={() => void copy(mic.join_url, "link")}
+        className="mt-2 flex w-full items-center gap-2 rounded-md border border-border bg-background px-3 py-2 text-left"
+        aria-label="Copy the room-mic link"
+      >
+        <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+          {mic.join_url}
+        </span>
+        <span className="shrink-0 text-xs font-medium">
+          {copied === "link" ? "Copied" : "Tap to copy"}
+        </span>
+      </button>
+      {mic.join_code && codeHost ? (
+        <p className="mt-3 text-xs leading-6 text-muted-foreground">
+          Or on that phone open{" "}
+          <span className="font-mono font-semibold text-foreground">{codeHost}</span> and type{" "}
+          <button
+            type="button"
+            onClick={() => void copy(mic.join_code ?? "", "code")}
+            className="rounded bg-background px-1.5 py-0.5 font-mono text-sm font-semibold tracking-[0.2em] text-foreground"
+            aria-label={`Join code ${mic.join_code}`}
+          >
+            {mic.join_code.slice(0, 3)} {mic.join_code.slice(3)}
+          </button>
+        </p>
+      ) : null}
+    </div>
   );
 }

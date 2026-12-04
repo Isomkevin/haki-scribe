@@ -454,7 +454,69 @@ Join (`/join`): `GET time`, `GET {token}[?status=ready|recording|uploading]`,
 - Presence (online / recording) is held in memory per process: fine on one instance; Phase 5 moves
   it to shared storage alongside segments.
 
-Phases 1, 1.1, 2 and 4 are done. **One phase remains on the active plan:**
-- **Phase 5 — scale and record integrity:** queued/GPU ASR, shared segment and presence storage
-  for several instances, capture-health dashboard, Keystone anchoring of chain hashes.
-- **Phase 3 — native app (Capacitor):** deferred until adoption justifies it.
+Superseded by 15.6.
+
+## 15. Phase 5 — platform connections, integrity anchoring, scale (4 Dec 2026)
+
+### 15.1 Room-mic fallback for phones that can't scan
+Under every QR code: the join link (tap to copy, with a select-and-copy fallback for old
+browsers) and a six-character code (`K7M 2QX`; no 0/O/1/I/L) typed at `<app>/j`.
+`GET /join/code/{code}` → token; 31⁶ ≈ 887 M codes, each live only while its mic is, removed
+on revoke, and lookups are limited to 20 a minute per client.
+
+### 15.2 Standalone first, connected when set up (`platform_sync.py`)
+HakiScribe needs nothing else to work. Two optional connectors (Settings → Connectors):
+- **HakiChain**: when the session's matter is linked to a HakiChain workspace, the record
+  transcript (speakers, flags, record-pass summary) and its integrity summary (per track: file
+  SHA-256, chain hash, parts, gaps, Keystone receipts) are filed with the existing ingress action
+  `finalize_transcript`, keyed by the session id (re-filing updates in place). Privileged
+  passages go as timing only — their text never leaves HakiScribe. Linking a matter later files
+  its existing sessions. No HakiChain change is needed.
+- **Keystone**: each verified recording's file SHA-256 and each version of the record transcript
+  (canonical text, `transcript.txt`, privileged lines replaced by a marker) are anchored via
+  `POST /v1/records` (`externalRef` makes it idempotent, private by default). Receipts update by
+  polling (1 min → 24 h backoff) or instantly from a signed `record.anchored` webhook at
+  `/webhooks/keystone`.
+- Triggers: a track completes (owner upload, room mic) → anchor it; record pass done, speakers
+  saved, privilege toggled → re-anchor and re-file (15 s debounce). "Sync now" queues everything.
+- Outbox: jobs live in the shared kv store and retry with backoff (30 s … 1 h, 12 attempts), so
+  a HakiChain or Keystone outage, or a sleeping server, never loses a sync.
+- UI: Transcript tab → **Record integrity & connections**: Standalone/Connected, the hashes kept
+  locally, each Keystone anchor (ledger transaction, Verify on Keystone, transcript text to
+  verify) and HakiChain filing (Open in HakiChain, or why it hasn't filed).
+- Anchoring is an interface (`AnchorProvider`); Keystone is the first provider. Config by
+  connector or env: `KEYSTONE_API_URL`, `KEYSTONE_API_KEY`, `KEYSTONE_WEB_URL`,
+  `KEYSTONE_ANCHOR_TARGET`, `KEYSTONE_WEBHOOK_SECRET`.
+
+### 15.3 Scale
+- `kv_store.py`: shared expiring state — Supabase table `haki_kv` (firm mode, migration 007),
+  a JSON file (workspace), memory (tests); degrades to memory on a database error. Holds room-mic
+  presence, join codes and the platform outbox, so several API instances agree.
+- Firm sessions keep connector state as append-only `platform` records (migration 007).
+- `GET /health/capture`: ffmpeg, diarization models, recordings disk, S3 mirror, shared-state
+  backend, join secret, connectors, outbox backlog — with plain-language problems.
+- Still single-volume: recording segments must reach the instance that stores them. Run one API
+  instance with the recordings disk (current Render setup), or add shared storage before scaling
+  out. The record pass already detects stale jobs from another instance.
+
+### 15.4 Accessibility fix found by testing
+Connector dialog fields now have labels bound to their inputs (and help text as descriptions).
+
+### 15.5 Verification
+- Backend 238 tests (platform sync against a fake that follows KeyStone's real API: anchoring,
+  idempotency, outage retry, signed webhook, firm-mode records; HakiChain filing, not-linked,
+  outage then recovery; codes, rate limit; kv store; capture health).
+- Frontend 24 tests; build OK; tsc unchanged (6 pre-existing errors).
+- Full-app browser E2E (`scripts/e2e-capture/full_app_e2e.py`, phone viewport): **35/35** —
+  public pages, sign-in, new session, room setup, recording with flag and Dark screen, record
+  pass (4 speakers, 8 s), role suggestions, Listen, speakers, privilege, analysis (7 actions),
+  generation (6 results), integrity panel standalone, library pages, then connecting Keystone and
+  HakiChain in Settings, linking the matter, filing (privileged text withheld), both anchors
+  confirmed and shown. No console errors.
+- Room-mic E2E re-run with shared presence: alignment 14 853 ms (confidence 0.88), witness mic
+  used; fallback: link copied, code opens the join page, wrong code explained.
+
+### 15.6 Ops and phases remaining
+- Run migration `007_haki_kv.sql`. Optional: Keystone env vars or connector; Keystone webhook.
+- All active phases (1, 1.1, 2, 4, 5) are done. Deferred: **Phase 3 — native app (Capacitor)**,
+  until adoption justifies it. Keystone goes live by connecting it; no code change.

@@ -1275,6 +1275,60 @@ export const recordPassApi = {
   },
 };
 
+export interface AnchorReceipt {
+  provider?: string;
+  record_id?: string;
+  status?: "pending" | "submitted" | "anchored" | "revoked" | "retrying" | "failed";
+  fingerprint?: string;
+  anchor?: { chain?: string; network?: string; txid?: string; explorerUrl?: string | null; timestamp?: string | null } | null;
+  verify_url?: string | null;
+  error?: string | null;
+  passages?: number;
+}
+
+export interface PlatformStatus {
+  mode: "standalone" | "connected";
+  hakichain: {
+    configured: boolean;
+    state?: "standalone" | "not_linked" | "synced" | "retrying" | "failed";
+    error?: string | null;
+    workspace_url?: string | null;
+    synced_at?: number;
+    passages?: number;
+  };
+  keystone: {
+    configured: boolean;
+    tracks: Record<string, AnchorReceipt>;
+    transcript: AnchorReceipt | null;
+  };
+  local_integrity: Record<string, { chain_sha256?: string; file_sha256?: string; segments?: number; format?: string }>;
+  pending: { kind: string; part: string | null; attempts: number; last_error: string | null; next_at_ms: number }[];
+}
+
+function platformPath(sessionId: string, rest = "") {
+  return `${productionAuthEnabled ? "/production" : "/sessions"}/${sessionId}/platform${rest}`;
+}
+
+/** Optional connectors: HakiChain filing and Keystone anchoring. Standalone when neither is set up. */
+export const platformApi = {
+  status: (sessionId: string) =>
+    request<PlatformStatus>(platformPath(sessionId), productionAuthEnabled ? { headers: productionSessionHeaders() } : undefined),
+  sync: (sessionId: string) =>
+    request<{ queued: string[]; status: PlatformStatus }>(platformPath(sessionId, "/sync"), {
+      method: "POST",
+      ...(productionAuthEnabled ? { headers: productionSessionHeaders(true) } : {}),
+    }),
+  /** The exact text whose SHA-256 is anchored (drop it on Keystone to verify). */
+  transcriptText: async (sessionId: string): Promise<Blob> => {
+    const response = await fetch(apiUrl(platformPath(sessionId, "/transcript.txt")), {
+      credentials: productionAuthEnabled ? "include" : "same-origin",
+      headers: productionAuthEnabled ? productionSessionHeaders() : {},
+    });
+    if (!response.ok) throw new ApiError("The transcript text is not available.", response.status);
+    return response.blob();
+  },
+};
+
 export const ROOM_MIC_POSITIONS = [
   { id: "bench", label: "Bench" },
   { id: "witness", label: "Witness box" },
@@ -1299,6 +1353,9 @@ export interface RoomMic {
   created_at: number;
   expires_at: number;
   join_url: string;
+  /** Six-character code typed at code_url on a phone that cannot scan. */
+  join_code?: string;
+  code_url?: string;
   revoked: boolean;
   uploaded?: boolean;
   presence?: { online?: boolean; state?: string; segments?: number; last_seen_ms?: number };
@@ -1362,6 +1419,9 @@ const joinPath = (token: string, rest = "") => `/join/${encodeURIComponent(token
 
 /** Room-mic side: everything is authorised by the signed token in the QR link alone. */
 export const joinApi = {
+  /** A code typed on a phone that could not scan → its signed join token. */
+  byCode: async (code: string) =>
+    (await request<{ token: string }>(`/join/code/${encodeURIComponent(code.trim())}`)).token,
   serverTime: async () => (await request<{ server_time_ms: number }>("/join/time")).server_time_ms,
   /** status tells the owner's list whether this phone is ready or recording. */
   info: (token: string, status?: "ready" | "recording" | "uploading") =>

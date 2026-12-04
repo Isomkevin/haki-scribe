@@ -42,3 +42,16 @@ Expected: the owner sees the witness phone as Recording; after Stop the room mic
 ("Done, thank you"); alignment ≈ 15 000 ms with confidence > 0.8; one speaker is "Mostly heard on
 the Witness box mic" and their passages use that mic.
 
+## 4. The whole app, standalone then connected
+
+`fake_platforms.py` stands in for HakiChain's `hakiscribe-ingress` and Keystone's API with the
+same request and response shapes.
+
+```bash
+uvicorn fake_platforms:app --port 8100
+HAKICHAIN_API_BASE=http://127.0.0.1:8100/hakichain HAKICHAIN_SUPABASE_ANON_KEY=anon \
+  HAKISCRIBE_JOIN_SECRET=e2e uvicorn fake_backend:app --port 8000
+VITE_API_BASE_URL=http://127.0.0.1:8000 npx vite dev --port 3000
+python full_app_e2e.py four-speakers.wav     # 35 checks; screenshots e1…e11
+```
+

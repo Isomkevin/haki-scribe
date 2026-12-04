@@ -18,7 +18,16 @@ from app.models.schemas import (
     SpeakerRelabelRequest,
     TranscriptSegment,
 )
-from app.services import demo_library, record_pass_jobs, session_recordings, storage, transcription, workspace
+from app.services import (
+    anchoring,
+    demo_library,
+    platform_sync,
+    record_pass_jobs,
+    session_recordings,
+    storage,
+    transcription,
+    workspace,
+)
 
 router = APIRouter()
 
@@ -186,6 +195,7 @@ def relabel_speakers(session_id: uuid.UUID, payload: SpeakerRelabelRequest):
         raise HTTPException(status_code=404, detail="Session not found")
     segments = storage.relabel_speakers(session_id, payload.mapping)
     workspace.capture_speaker_contacts(session_id)
+    platform_sync.on_record_changed(platform_sync.PlatformRef(session_id))
     return segments
 
 
@@ -200,6 +210,7 @@ def redact_segment(session_id: uuid.UUID, segment_id: uuid.UUID, payload: Segmen
     segment = storage.update_segment(session_id, segment_id, redacted=payload.redacted, text=payload.text)
     if segment is None:
         raise HTTPException(status_code=404, detail="Segment not found")
+    platform_sync.on_record_changed(platform_sync.PlatformRef(session_id))
     return segment
 
 
@@ -253,6 +264,7 @@ def complete_recording(session_id: uuid.UUID, track: str, manifest: RecordingMan
     updated = storage.update_session_fields(session_id, capture=capture)
     if updated is None:
         raise HTTPException(status_code=404, detail="Session not found")
+    platform_sync.on_track_completed(platform_sync.PlatformRef(session_id), track)
     return updated
 
 
@@ -281,6 +293,9 @@ class _WorkspaceRecordPass:
 
     def __init__(self, session_id: uuid.UUID):
         self.session_id = session_id
+
+    def platform_ref(self):
+        return platform_sync.PlatformRef(self.session_id)
 
     def recording_path(self, track: str):
         detail = storage.get_session(self.session_id)
@@ -345,3 +360,36 @@ def recording_clip(session_id: uuid.UUID, track: str, start_ms: int = Query(...,
     except audio_decode.DecodeError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return Response(content=data, media_type="audio/wav", headers={"Cache-Control": "private, max-age=300"})
+
+
+# ---------------------------------------------------------------------------
+# Platform connectors (HakiChain filing, Keystone anchoring) — optional
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{session_id}/platform")
+def platform_status(session_id: uuid.UUID):
+    detail = _require_session(session_id)
+    return platform_sync.status(platform_sync.PlatformRef(session_id), detail)
+
+
+@router.post("/{session_id}/platform/sync", status_code=202)
+async def platform_sync_now(session_id: uuid.UUID):
+    _require_session(session_id)
+    ref = platform_sync.PlatformRef(session_id)
+    queued = platform_sync.sync_now(ref)
+    await platform_sync.run_due()  # do it now; failures stay queued and retry
+    return {**queued, "status": platform_sync.status(ref)}
+
+
+@router.get("/{session_id}/platform/transcript.txt")
+def platform_transcript_text(session_id: uuid.UUID):
+    """The exact text whose SHA-256 is anchored: drop it on Keystone to verify."""
+    from fastapi.responses import PlainTextResponse
+
+    detail = _require_session(session_id)
+    canonical, digest = anchoring.transcript_fingerprint([s.model_dump(mode="json") for s in detail.transcript])
+    return PlainTextResponse(canonical, headers={
+        "Content-Disposition": f'attachment; filename="{session_id}-record-transcript.txt"',
+        "X-Content-SHA256": digest,
+    })

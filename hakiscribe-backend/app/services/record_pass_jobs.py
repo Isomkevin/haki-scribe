@@ -153,6 +153,14 @@ async def _run(adapter: Adapter, track: str, state: dict[str, Any]) -> None:
         await _call(adapter, adapter.write_transcript, rows)
         state.update(state="done", step="complete", progress=1.0, detail=None, meta=meta, finished_at=_now(), updated_at=_now())
         await _call(adapter, adapter.save_state, dict(state))
+        platform_ref = getattr(adapter, "platform_ref", None)
+        if platform_ref is not None:
+            from app.services import platform_sync
+
+            try:
+                platform_sync.on_record_changed(platform_ref())
+            except Exception:  # noqa: BLE001 — connectors never fail the record pass
+                logger.exception("could not queue platform sync for %s", adapter.session_id)
         await _call(adapter, adapter.audit, "record_pass_completed", {
             "track": track, "segments": meta.get("segments"), "speakers": meta.get("speakers"),
             "asr_failed": meta.get("asr_failed"), "diarization": (meta.get("diarization") or {}).get("backend"),

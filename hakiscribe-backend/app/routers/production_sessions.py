@@ -31,7 +31,15 @@ from app.models.schemas import (
 )
 from app.services.production_auth import require_csrf
 from app.services.production_auth import require_production_user
-from app.services import live_stream, record_pass_jobs, room_mics, session_recordings, transcription
+from app.services import (
+    anchoring,
+    live_stream,
+    platform_sync,
+    record_pass_jobs,
+    room_mics,
+    session_recordings,
+    transcription,
+)
 from app.routers.stream import live_speaker
 from app.services.tenant_context import (
     production_client,
@@ -44,7 +52,7 @@ from app.services.tenant_context import (
 router = APIRouter()
 
 # "capture" and "record_pass" need migration 006 (adds it to the haki_session_records check constraint).
-RecordType = Literal["segment", "flag", "action", "result", "chat", "contact", "capture", "record_pass"]
+RecordType = Literal["segment", "flag", "action", "result", "chat", "contact", "capture", "record_pass", "platform"]
 
 
 class WorkspaceCreate(BaseModel):
@@ -91,6 +99,7 @@ def session_detail(client, row: dict[str, Any]) -> SessionDetail:
     results: dict[str, ActionResult] = {}
     capture: dict[str, Any] | None = None
     record_pass_state: dict[str, Any] | None = None
+    platform_state: dict[str, Any] | None = None
     for record in response.data or []:
         payload = record.get("payload") or {}
         try:
@@ -107,6 +116,8 @@ def session_detail(client, row: dict[str, Any]) -> SessionDetail:
                 results[str(result.action_id)] = result
             elif record["record_type"] == "record_pass":
                 record_pass_state = payload
+            elif record["record_type"] == "platform":
+                platform_state = platform_sync.merge_platform(platform_state, payload)
             elif record["record_type"] == "capture":
                 kind = payload.get("kind")
                 if kind == "room_mic":
@@ -124,7 +135,8 @@ def session_detail(client, row: dict[str, Any]) -> SessionDetail:
             # workspace view; operational monitoring should investigate them.
             continue
     return SessionDetail(
-        **{**_to_session(row).model_dump(), "capture": capture, "record_pass": record_pass_state}, transcript=list(transcript_by_id.values()),
+        **{**_to_session(row).model_dump(), "capture": capture, "record_pass": record_pass_state,
+           "platform": platform_state}, transcript=list(transcript_by_id.values()),
         flagged_moments=flags, detected_actions=list(actions.values()), action_results=list(results.values()),
     )
 
@@ -298,6 +310,7 @@ async def relabel_speakers(
         if segment.speaker in payload.mapping:
             segment.speaker = payload.mapping[segment.speaker]
             append_record(client, session_id, user.id, "segment", segment.model_dump(mode="json"))
+    platform_sync.on_record_changed(platform_sync.PlatformRef(session_id, str(organisation_id), user.id))
     return session_detail(client, row).transcript
 
 
@@ -320,6 +333,7 @@ async def update_segment(
     if payload.text is not None:
         segment.text = payload.text.strip()
     append_record(client, session_id, user.id, "segment", segment.model_dump(mode="json"))
+    platform_sync.on_record_changed(platform_sync.PlatformRef(session_id, str(organisation_id), user.id))
     return segment
 
 
@@ -451,6 +465,7 @@ async def complete_recording(
             "gaps": len(manifest.gaps),
         },
     }).execute()
+    platform_sync.on_track_completed(platform_sync.PlatformRef(session_id, str(organisation_id), user.id), track)
     return session_detail(client, row)
 
 
@@ -490,6 +505,9 @@ class _FirmRecordPass:
         self.user = user
         self.organisation_id = organisation_id
         self.session_id = uuid.UUID(str(row["id"]))
+
+    def platform_ref(self):
+        return platform_sync.PlatformRef(self.session_id, str(self.organisation_id), self.user.id)
 
     def recording_path(self, track: str):
         return session_recordings.available_recording(
@@ -655,11 +673,52 @@ async def revoke_room_mic(session_id: uuid.UUID, nonce: str, context=Depends(req
                           _csrf: None = Depends(require_csrf)):
     user, organisation_id, client = _scope(context)
     row = require_session_access(client, session_id, organisation_id, user.id)
-    if nonce not in room_mics.registry(session_detail(client, row).capture):
+    mics = room_mics.registry(session_detail(client, row).capture)
+    if nonce not in mics:
         raise HTTPException(status_code=404, detail="Room mic not found")
+    room_mics.drop_code(mics[nonce].get("join_code"))
     append_record(client, session_id, user.id, "capture", {"kind": "room_mic_revoked", "nonce": nonce})
     _audit(client, organisation_id, user.id, "room_mic_revoked", session_id, {"nonce": nonce})
     return {"revoked": nonce}
 
 
 from app.routers.room_mics import RoomMicRequest  # noqa: E402  (annotation used above)
+
+
+# ---------------------------------------------------------------------------
+# Platform connectors (HakiChain filing, Keystone anchoring) — optional
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{session_id}/platform")
+async def platform_status(session_id: uuid.UUID, context=Depends(require_organisation)):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    ref = platform_sync.PlatformRef(session_id, str(organisation_id), user.id)
+    return platform_sync.status(ref, session_detail(client, row))
+
+
+@router.post("/{session_id}/platform/sync", status_code=202)
+async def platform_sync_now(session_id: uuid.UUID, context=Depends(require_organisation),
+                            _csrf: None = Depends(require_csrf)):
+    user, organisation_id, client = _scope(context)
+    require_session_access(client, session_id, organisation_id, user.id)
+    ref = platform_sync.PlatformRef(session_id, str(organisation_id), user.id)
+    queued = platform_sync.sync_now(ref)
+    await platform_sync.run_due()
+    _audit(client, organisation_id, user.id, "platform_sync_requested", session_id, queued)
+    return {**queued, "status": platform_sync.status(ref)}
+
+
+@router.get("/{session_id}/platform/transcript.txt")
+async def platform_transcript_text(session_id: uuid.UUID, context=Depends(require_organisation)):
+    from fastapi.responses import PlainTextResponse
+
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    detail = session_detail(client, row)
+    canonical, digest = anchoring.transcript_fingerprint([s.model_dump(mode="json") for s in detail.transcript])
+    return PlainTextResponse(canonical, headers={
+        "Content-Disposition": f'attachment; filename="{session_id}-record-transcript.txt"',
+        "X-Content-SHA256": digest,
+    })

@@ -62,6 +62,7 @@ def new_entry(capture: Optional[dict[str, Any]], session_id: uuid.UUID, payload:
         session_id, track, payload.position, organisation_id=organisation_id, owner_id=owner_id
     )
     url = room_mics.join_url(payload.join_base, token)
+    code = room_mics.issue_code(token, claims.expires_at)
     return {
         "nonce": claims.nonce,
         "track": track,
@@ -71,6 +72,8 @@ def new_entry(capture: Optional[dict[str, Any]], session_id: uuid.UUID, payload:
         "created_at": int(time.time() * 1000),
         "expires_at": claims.expires_at * 1000,
         "join_url": url,
+        "join_code": code,
+        "code_url": room_mics.app_url(payload.join_base, "/j"),
         "revoked": False,
         **({"preset": payload.preset} if payload.preset in _PRESETS else {}),
         **({"room_mode": payload.room_mode} if payload.room_mode in _ROOM_MODES else {}),
@@ -136,6 +139,7 @@ def revoke_room_mic(session_id: uuid.UUID, nonce: str):
     detail = _session(session_id)
     if nonce not in room_mics.registry(detail.capture):
         raise HTTPException(status_code=404, detail="Room mic not found")
+    room_mics.drop_code(room_mics.registry(detail.capture)[nonce].get("join_code"))
     storage.update_session_fields(session_id, capture=room_mics.merge_revoked(detail.capture, nonce))
     return {"revoked": nonce}
 
@@ -222,6 +226,20 @@ def _resolve(token: str) -> _Target:
     return target
 
 
+@join_router.get("/code/{code}")
+def join_by_code(code: str, request: Request):
+    """Short code typed on a phone that could not scan → the signed join token."""
+    client = request.client.host if request.client else "anon"
+    try:
+        token = room_mics.resolve_code(code, client)
+    except room_mics.JoinError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    if not token:
+        raise HTTPException(status_code=404, detail="No room mic has that code. Check it with the person recording.")
+    _resolve(token)  # still live, not revoked, right mode
+    return {"token": token}
+
+
 @join_router.get("/time")
 def server_time():
     return {"server_time_ms": int(time.time() * 1000)}
@@ -293,6 +311,10 @@ async def join_complete(token: str, manifest: RecordingManifest):
     stored.pop("path", None)
     target.save_track(manifest_json, stored)
     room_mics.touch(claims.nonce, state="uploaded")
+    from app.services import platform_sync
+
+    platform_sync.on_track_completed(
+        platform_sync.PlatformRef(claims.session_id, claims.organisation_id, claims.owner_id), claims.track)
     # A new track improves the record: run (or re-run) the record pass once the primary is in.
     rerun = None
     try:

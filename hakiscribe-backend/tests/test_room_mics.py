@@ -142,6 +142,25 @@ class WorkspaceJoinTests(_Base):
         token = r.json()["join_url"].rsplit("/", 1)[1]
         self.assertEqual(self.http.get(f"/join/{token}").json()["preset"], "court_record")
 
+    def test_short_code_for_phones_that_cannot_scan(self):
+        mic = self.issue()
+        code = mic["join_code"]
+        self.assertEqual(len(code), 6)
+        self.assertTrue(mic["code_url"].endswith("/j"))
+        token = mic["join_url"].rsplit("/", 1)[1]
+        typed = f" {code[:3].lower()}-{code[3:]} "  # spaces, dash, lower case all fine
+        self.assertEqual(self.http.get(f"/join/code/{typed}").json()["token"], token)
+        self.assertEqual(self.http.get("/join/code/ZZZZZZ").status_code, 404)
+        # Removing the mic kills its code.
+        self.http.delete(f"{self.base}/room-mics/{mic['nonce']}")
+        self.assertEqual(self.http.get(f"/join/code/{code}").status_code, 404)
+
+    def test_code_guessing_is_rate_limited(self):
+        room_mics._code_attempts.clear()
+        codes = [self.http.get("/join/code/ABCDEF").status_code for _ in range(room_mics.CODE_LOOKUPS_PER_MINUTE + 1)]
+        self.assertEqual(codes[-1], 429)
+        room_mics._code_attempts.clear()
+
     def test_join_page_reports_its_status(self):
         mic = self.issue()
         token = mic["join_url"].rsplit("/", 1)[1]

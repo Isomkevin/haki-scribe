@@ -38,6 +38,8 @@ class Session(BaseModel):
     capture: Optional[dict[str, Any]] = None
     # Record pass (full recording → record transcript with speakers); see record_pass_jobs.
     record_pass: Optional[dict[str, Any]] = None
+    # Optional platform connectors: HakiChain filing and Keystone anchoring state.
+    platform: Optional[dict[str, Any]] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
