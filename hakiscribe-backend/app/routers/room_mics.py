@@ -103,9 +103,12 @@ def create_room_mic(session_id: uuid.UUID, payload: RoomMicRequest):
         entry = new_entry(detail.capture, session_id, payload)
     except room_mics.JoinError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    capture = room_mics.merge_entry(detail.capture, entry)
-    capture.pop("room_mics_state", None)  # a new mic re-opens the room
-    storage.update_session_fields(session_id, capture=capture)
+    def add(capture):
+        merged = room_mics.merge_entry(capture, entry)
+        merged.pop("room_mics_state", None)  # a new mic re-opens the room
+        return merged
+
+    storage.update_capture(session_id, add)
     return with_qr(entry)
 
 
@@ -130,7 +133,7 @@ def room_mic_qr(session_id: uuid.UUID, nonce: str):
 @owner_router.post("/{session_id}/room-mics/stop")
 def stop_room_mics(session_id: uuid.UUID):
     detail = _session(session_id)
-    storage.update_session_fields(session_id, capture={**(detail.capture or {}), "room_mics_state": "stopped"})
+    storage.update_capture(session_id, lambda capture: {**(capture or {}), "room_mics_state": "stopped"})
     return {"state": "stopped"}
 
 
@@ -140,7 +143,7 @@ def revoke_room_mic(session_id: uuid.UUID, nonce: str):
     if nonce not in room_mics.registry(detail.capture):
         raise HTTPException(status_code=404, detail="Room mic not found")
     room_mics.drop_code(room_mics.registry(detail.capture)[nonce].get("join_code"))
-    storage.update_session_fields(session_id, capture=room_mics.merge_revoked(detail.capture, nonce))
+    storage.update_capture(session_id, lambda capture: room_mics.merge_revoked(capture, nonce))
     return {"revoked": nonce}
 
 
@@ -161,9 +164,8 @@ class _Target:
 
     def save_track(self, manifest: dict[str, Any], stored: dict[str, Any]) -> None:
         if self.firm is None:
-            detail = storage.get_session(self.claims.session_id)
-            capture = session_recordings.merge_capture(detail.capture, self.claims.track, manifest, stored)
-            storage.update_session_fields(self.claims.session_id, capture=capture)
+            storage.update_capture(self.claims.session_id, lambda capture: session_recordings.merge_capture(
+                capture, self.claims.track, manifest, stored))
             return
         from app.routers import production_sessions
 

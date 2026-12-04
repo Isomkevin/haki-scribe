@@ -11,6 +11,7 @@ code-switch sessions via `transcribe_file` (legal court-hearing mode).
 import asyncio
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -101,6 +102,28 @@ def should_refine_with_sahara(
         detected_mode=detected_mode,
         transcript_text=transcript_text,
     )
+
+
+_NON_SPEECH_WORDS = (
+    "blank_audio|blank audio|music|sound|sounds|noise|background noise|buzzing|applause|laughter|laughs|"
+    "silence|cough|coughing|coughs|static|beep|beeping|clapping|typing|wind|breathing|sighs|sigh|"
+    "no speech|speaking in foreign language|foreign language|footsteps|door closes|bell|phone ringing"
+)
+_NON_SPEECH_RE = re.compile(rf"[\[\(\*]\s*(?:{_NON_SPEECH_WORDS})\s*[\]\)\*]?", re.IGNORECASE)
+_MUSIC_RE = re.compile(r"[♪♫]+")
+# Any other sound description in Whisper's style: lower-case words in brackets, at least one of
+# them four letters or longer — "(birds chirping)", "(inhales)", "[door slams]". Enumerations
+# such as "(a)", "(ii)" and "(iv)" are too short to match; transcript markers that matter in a
+# record ("[inaudible]", "[crosstalk]", "[unclear]", "[indistinct]") are kept.
+_DESCRIPTION_RE = re.compile(r"[\[\(](?!\s*(?:inaudible|crosstalk|unclear|indistinct)\b)(?=[a-z ]*[a-z]{4})[a-z][a-z ]*[\]\)]")
+
+
+def clean_asr_text(text: Optional[str]) -> str:
+    """Drop Whisper-style non-speech annotations — "(buzzing)", "[BLANK_AUDIO]", "[Music]", "♪" —
+    which are not words anyone said. Legal markers such as "[inaudible]" and enumerations like
+    "(a)" or "section 3(1)" are kept."""
+    cleaned = _MUSIC_RE.sub(" ", _DESCRIPTION_RE.sub(" ", _NON_SPEECH_RE.sub(" ", text or "")))
+    return " ".join(cleaned.split()).strip()
 
 
 class TranscriptionProvider(ABC):

@@ -159,3 +159,18 @@ class DiarizedRecordPassTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NonSpeechTests(unittest.TestCase):
+    def test_whisper_noise_annotations_are_not_words(self):
+        from app.services.transcription import clean_asr_text
+
+        self.assertEqual(clean_asr_text("(buzzing)"), "")
+        self.assertEqual(clean_asr_text("[BLANK_AUDIO"), "")
+        self.assertEqual(clean_asr_text("Thank you (laughter) My Lady"), "Thank you My Lady")
+        self.assertEqual(clean_asr_text("(birds chirping)"), "")
+        self.assertEqual(clean_asr_text("Witness: (inhales) yes"), "Witness: yes")
+        self.assertEqual(clean_asr_text("under paragraph (iv) and (ii)"), "under paragraph (iv) and (ii)")
+        # Legal text and transcript markers stay.
+        self.assertEqual(clean_asr_text("Section 3(1) and (a) apply."), "Section 3(1) and (a) apply.")
+        self.assertEqual(clean_asr_text("[inaudible] he said"), "[inaudible] he said")

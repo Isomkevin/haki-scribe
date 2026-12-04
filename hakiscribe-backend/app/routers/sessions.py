@@ -260,8 +260,9 @@ def complete_recording(session_id: uuid.UUID, track: str, manifest: RecordingMan
         stored = session_recordings.complete(session_id, track, manifest.model_dump(mode="json"))
     except session_recordings.RecordingError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    capture = session_recordings.merge_capture(detail.capture, track, manifest.model_dump(mode="json"), stored)
-    updated = storage.update_session_fields(session_id, capture=capture)
+    manifest_json = manifest.model_dump(mode="json")
+    updated = storage.update_capture(
+        session_id, lambda capture: session_recordings.merge_capture(capture, track, manifest_json, stored))
     if updated is None:
         raise HTTPException(status_code=404, detail="Session not found")
     platform_sync.on_track_completed(platform_sync.PlatformRef(session_id), track)

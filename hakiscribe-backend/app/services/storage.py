@@ -158,6 +158,22 @@ def update_session_fields(session_id: uuid.UUID, **fields) -> Optional[Session]:
     return session
 
 
+_capture_lock = __import__("threading").RLock()
+
+
+def update_capture(session_id: uuid.UUID, change) -> Optional[Session]:
+    """Read-modify-write a session's capture atomically: change(latest_capture) -> new capture.
+
+    Recording uploads finish on worker threads (a room mic and the main phone often within the
+    same second); merging into a capture read before a long finalize step would drop the other
+    track. Always merge into the latest capture, under one lock."""
+    with _capture_lock:
+        session = _sessions.get(session_id)
+        if session is None:
+            return None
+        return update_session_fields(session_id, capture=change(session.capture))
+
+
 def append_segment(session_id: uuid.UUID, segment: TranscriptSegment) -> None:
     _transcripts.setdefault(session_id, []).append(segment)
     _persist()

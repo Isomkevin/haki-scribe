@@ -269,3 +269,20 @@ class FirmJoinTests(_Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CaptureRaceTests(unittest.TestCase):
+    def test_late_primary_completion_keeps_a_room_mic_that_finished_first(self):
+        """The main phone's upload finalizes slowly; a room mic completes meanwhile. Both stay."""
+        from unittest import mock
+
+        from app.models.schemas import Session, SessionSource
+        from app.services import storage
+
+        with mock.patch.object(storage, "_persist", lambda: None):
+            session = storage.create_session(Session(title="race", source=SessionSource.mic))
+            stale = storage.get_session(session.id).capture  # read before the long finalize
+            storage.update_capture(session.id, lambda c: {**(c or {}), "tracks": {**((c or {}).get("tracks") or {}), "witness": {"x": 1}}})
+            storage.update_capture(session.id, lambda c: {**(c or {}), "tracks": {**((c or {}).get("tracks") or {}), "primary": {"y": 2}}})
+            self.assertIsNone(stale)
+            self.assertEqual(set(storage.get_session(session.id).capture["tracks"]), {"witness", "primary"})

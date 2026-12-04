@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from fastapi import WebSocket
 
-from app.services import live_audio
+from app.services import live_audio, transcription
 from app.services.transcription import TranscriptionProvider, TranscriptionResult
 
 log = logging.getLogger(__name__)
@@ -83,7 +83,7 @@ async def _serve_v2(
                 log.warning("live ASR failed for %s-%sms: %s", seg.start_ms, seg.end_ms, exc)
                 await _send(websocket, {"type": "asr_error", "start_ms": seg.start_ms, "end_ms": seg.end_ms})
                 continue
-            text = (result.text or "").strip()
+            text = transcription.clean_asr_text(result.text)
             if not text:
                 continue
             extra = {"live": True, "protocol": 2, "peak_dbfs": seg.peak_dbfs, "device": device}
@@ -158,7 +158,7 @@ async def _serve_legacy(
                 continue
         result = await provider.transcribe_chunk(chunk, language_hint=language_hint)
         chunk = None
-        text = (result.text or "").strip()
+        text = transcription.clean_asr_text(result.text)
         if text:
             payload = await emit(elapsed_ms, elapsed_ms + LEGACY_CHUNK_MS, text, result, {"live": True, "protocol": 1})
             if payload is not None and not await _send(websocket, payload):

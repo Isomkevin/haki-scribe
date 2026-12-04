@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from app.services import audio_decode, court_roles, diarization, live_audio
+from app.services import audio_decode, court_roles, diarization, live_audio, transcription
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +126,7 @@ async def _transcribe_utterances(provider, utterances, language_hint, progress: 
                 if isinstance(result.raw, dict) and result.raw.get("error"):
                     failed = True
                     continue
-                text, confidence, failed = (result.text or "").strip(), result.confidence, False
+                text, confidence, failed = transcription.clean_asr_text(result.text), result.confidence, False
                 break
             results[index] = (text, confidence, failed)
             done += 1
