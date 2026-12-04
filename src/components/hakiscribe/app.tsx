@@ -24,6 +24,8 @@ import {
   MessageCircle,
   MessageSquare,
   Mic,
+  Moon,
+  QrCode,
   NotebookPen,
   Radio,
   RefreshCw,
@@ -86,11 +88,42 @@ import {
   warmWorkspace,
   whatsappShareUrl,
   websocketUrl,
+  sessionRecordingApi,
+  joinApi,
+  roomMicApi,
+  roomMicPositionLabel,
 } from "@/lib/hakiscribe";
+import { canVibrate, WebCaptureEngine, type LiveStatus } from "@/lib/capture/web-engine";
+import { RECORDING_PRESETS, type RecordingPreset } from "@/lib/capture/presets";
+import { assembleBlob, type CaptureGap } from "@/lib/capture/segment-store";
+import { importRecordingFile } from "@/lib/capture/import";
+import { uploadAllowed, uploadPending } from "@/lib/capture/uploader";
+import { CaptureSetup, LevelMeter, type CaptureChoice } from "./capture-setup";
+import { PendingRecordingBanner } from "./pending-recording";
+import { useLevel } from "@/hooks/use-capture-level";
+import {
+  CAPTURE_CHANGED_EVENT,
+  EXTENSIONS,
+  notifyCaptureChanged,
+  uploadKeptRecording,
+} from "@/lib/capture/recording-actions";
+import { ListenButton, RecordPassBanner, RecordPassScreen } from "./record-pass";
+import { RoomMicsSheet } from "./room-mics";
+import { DarkRecordingScreen } from "./dark-screen";
+import { useRoomMics } from "@/hooks/use-room-mics";
+import { syncClock } from "@/lib/capture/clock";
+import { recordPassActive } from "@/hooks/use-record-pass";
+import {
+  buildSpeakerLabels,
+  rolesForRoom,
+  summarizeSpeakers,
+  type SpeakerChoice,
+} from "@/lib/capture/speaker-roles";
 import {
   LANGUAGE_OPTIONS,
   languageLabel,
   loadWorkspaceSettings,
+  saveCaptureDefaults,
   shouldAutoSaharaRefine,
   usesSaharaRefine,
 } from "@/lib/workspace-settings";
@@ -1310,9 +1343,22 @@ function LibraryMatters({ matters, contacts }: { matters: Matter[]; contacts: Co
   );
 }
 
-type FlowStep = "recording" | "speakers" | "redact" | "analyzing" | "tray" | "results";
+type FlowStep = "recording" | "record_pass" | "speakers" | "redact" | "analyzing" | "tray" | "results";
 
 export function SessionPage({ sessionId, fresh }: { sessionId: string; fresh: boolean }) {
+  return (
+    <>
+      <SessionFlow sessionId={sessionId} fresh={fresh} />
+      <PendingRecordingBanner sessionId={sessionId} />
+    </>
+  );
+}
+
+/** Sahara sync accepts ~12 MB; longer recordings keep their live captions. */
+const SAHARA_MAX_BYTES = 12_000_000;
+
+
+function SessionFlow({ sessionId, fresh }: { sessionId: string; fresh: boolean }) {
   const queryClient = useQueryClient();
   const detail = useQuery({
     queryKey: ["session", sessionId],
@@ -1321,14 +1367,21 @@ export function SessionPage({ sessionId, fresh }: { sessionId: string; fresh: bo
   });
   const [step, setStep] = useState<FlowStep | null>(null);
   useEffect(() => {
+    const refresh = () => void detail.refetch();
+    window.addEventListener(CAPTURE_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(CAPTURE_CHANGED_EVENT, refresh);
+  }, [detail]);
+  useEffect(() => {
     if (!detail.data || step) return;
     const data = detail.data;
     const hasTranscript = Boolean(data.transcript?.length);
     const hasActions = Boolean(data.detected_actions?.length);
     const hasResults = Boolean(data.action_results?.length);
-    if (fresh && data.status === "recording" && !hasTranscript) setStep("recording");
+    if (fresh && data.status === "recording" && !hasTranscript && !recordPassActive(data.record_pass))
+      setStep("recording");
     else if (hasResults && !fresh) setStep("results");
     else if (hasActions) setStep("tray");
+    else if (recordPassActive(data.record_pass)) setStep("record_pass");
     else if (data.status === "recording" && !hasTranscript) setStep("recording");
     else if (hasTranscript && !hasActions) setStep("speakers");
     else setStep("analyzing");
@@ -1362,14 +1415,28 @@ export function SessionPage({ sessionId, fresh }: { sessionId: string; fresh: bo
         session={session}
         onStopped={(next) => {
           queryClient.setQueryData(["session", sessionId], next);
+          setStep(recordPassActive(next.record_pass) ? "record_pass" : "speakers");
+        }}
+      />
+    );
+  if (step === "record_pass")
+    return (
+      <RecordPassScreen
+        session={session}
+        onDone={(next) => {
+          queryClient.setQueryData(["session", sessionId], next);
           setStep("speakers");
         }}
+        onSkip={() => setStep("speakers")}
       />
     );
   if (step === "speakers")
     return (
       <SpeakerScreen
+        // A finished record pass replaces the speaker labels: start the form fresh.
+        key={session.record_pass?.finished_at ?? "live"}
         session={session}
+        onRecordReady={() => void detail.refetch()}
         onNext={async () => {
           await detail.refetch();
           setStep("redact");
@@ -1426,17 +1493,46 @@ function RecordingScreen({
       void hakiApi.omiSetActive(session.id).catch(() => undefined);
     }
   }, [omiLinked, session.id, session.source]);
-  const recorder = useRef<MediaRecorder | null>(null);
-  const socket = useRef<WebSocket | null>(null);
-  const stream = useRef<MediaStream | null>(null);
-  const audioChunks = useRef<Blob[]>([]);
+  // Mic sessions capture through WebCaptureEngine (docs/engineering/hakiscribe-audio-capture).
+  const engine = useMemo(
+    () => (session.source === "mic" && WebCaptureEngine.supported() ? new WebCaptureEngine() : null),
+    // One engine per session: a new session id must get a fresh microphone pipeline.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session.id, session.source],
+  );
   const stopping = useRef(false);
+  const uploading = useRef(false);
+  const [started, setStarted] = useState(session.source !== "mic");
+  const [startingCapture, setStartingCapture] = useState(false);
+  const [capturePreset, setCapturePreset] = useState<RecordingPreset | null>(null);
+  const [liveStatus, setLiveStatus] = useState<LiveStatus>("off");
+  const [gaps, setGaps] = useState<CaptureGap[]>([]);
+  const [dimmed, setDimmed] = useState(false);
+  const [imported, setImported] = useState<null | "uploaded" | "saved">(null);
+  const level = useLevel(started && engine ? engine : null);
   const [elapsed, setElapsed] = useState(0);
   const [captions, setCaptions] = useState(session.transcript ?? []);
   const [flags, setFlags] = useState(session.flagged_moments ?? []);
   const [error, setError] = useState<string | null>(null);
   const [stoppingNow, setStoppingNow] = useState(false);
   const [refiningSahara, setRefiningSahara] = useState(false);
+  const [micsOpen, setMicsOpen] = useState(false);
+  const [captureRoomMode, setCaptureRoomMode] = useState<string | null>(null);
+  const roomMics = useRoomMics(session.id, {
+    enabled: started && session.source === "mic" && Boolean(engine),
+    fast: micsOpen,
+  });
+  const activeRoomMics = (roomMics.data?.mics ?? []).filter((mic) => !mic.revoked);
+  // Measured once while the user picks settings, so Start is never held up by the network.
+  const clockSync = useMemo(
+    () =>
+      session.source === "mic"
+        ? syncClock(joinApi.serverTime, { timeoutMs: 2500 })
+        : Promise.resolve(undefined),
+    // A fresh measurement per session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [session.id, session.source],
+  );
 
   const languageMix = useMemo(() => {
     const text = captions.map((line) => line.text).join(" ");
@@ -1446,70 +1542,123 @@ function RecordingScreen({
   const willAutoRefine = shouldAutoSaharaRefine(session.language_hint, languageMix.mode);
 
   useEffect(() => {
+    if (!started) return;
     const timer = window.setInterval(() => setElapsed(Date.now() - startedAt.current), 1000);
-    if (session.source === "mic") {
-      void navigator.mediaDevices
-        .getUserMedia({ audio: true })
-        .then((mediaStream) => {
-          stream.current = mediaStream;
-          audioChunks.current = [];
-          const ws = new WebSocket(websocketUrl(session.id));
-          socket.current = ws;
-          ws.onmessage = (event) => {
-            try {
-              setCaptions((current) => [
-                ...current,
-                JSON.parse(event.data as string) as TranscriptSegment,
-              ]);
-            } catch {
-              setError("A transcript update could not be read.");
-            }
-          };
-          ws.onerror = () => {
-            if (!stopping.current)
-              setError("Live transcription disconnected. Your session remains open.");
-          };
-          ws.onopen = () => {
-            const nextRecorder = new MediaRecorder(mediaStream);
-            recorder.current = nextRecorder;
-            nextRecorder.ondataavailable = (event) => {
-              if (event.data.size) {
-                audioChunks.current.push(event.data);
-                if (ws.readyState === WebSocket.OPEN) ws.send(event.data);
-              }
-            };
-            // Backend timestamps each chunk as 3s — keep the client in step.
-            nextRecorder.start(3000);
-          };
+    if (session.source === "mic") return () => window.clearInterval(timer);
+    const poll = window.setInterval(() => {
+      void hakiApi
+        .getSession(session.id)
+        .then((next) => {
+          setCaptions(next.transcript ?? []);
+          setFlags(next.flagged_moments ?? []);
         })
-        .catch(() =>
-          setError(
-            "Microphone access is required for a Mic session. Allow access, then reopen this session.",
-          ),
-        );
-    } else {
-      const poll = window.setInterval(() => {
-        void hakiApi
-          .getSession(session.id)
-          .then((next) => {
-            setCaptions(next.transcript ?? []);
-            setFlags(next.flagged_moments ?? []);
-          })
-          .catch(() => undefined);
-      }, 4000);
-      return () => {
-        window.clearInterval(timer);
-        window.clearInterval(poll);
-      };
-    }
+        .catch(() => undefined);
+    }, 4000);
     return () => {
       window.clearInterval(timer);
-      stopping.current = true;
-      if (recorder.current?.state === "recording") recorder.current.stop();
-      socket.current?.close();
-      stream.current?.getTracks().forEach((track) => track.stop());
+      window.clearInterval(poll);
     };
-  }, [session.id, session.source]);
+  }, [session.id, session.source, started]);
+
+  useEffect(
+    () => () => {
+      stopping.current = true;
+      void engine?.dispose();
+    },
+    [engine],
+  );
+
+  const backgroundUpload = async (preset: RecordingPreset) => {
+    if (uploading.current || !uploadAllowed({ preset })) return;
+    uploading.current = true;
+    try {
+      await uploadPending(sessionRecordingApi, session.id, "primary");
+    } catch {
+      // Retried at Stop and from the pending-recording bar; the device copy is safe.
+    } finally {
+      uploading.current = false;
+    }
+  };
+
+  const startCapture = async (choice: CaptureChoice) => {
+    if (!engine) return;
+    setStartingCapture(true);
+    saveCaptureDefaults({
+      captureRoomMode: choice.roomMode,
+      capturePreset: choice.presetChoice,
+      captureInputId: choice.inputId,
+    });
+    let liveUrl: string | null = null;
+    try {
+      liveUrl = websocketUrl(session.id);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Live captions are unavailable; still recording.");
+    }
+    const clockOffsetMs = await Promise.race([
+      clockSync.catch(() => undefined),
+      new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), 800)),
+    ]);
+    try {
+      await engine.start({
+        sessionId: session.id,
+        preset: choice.preset,
+        clockOffsetMs,
+        websocketUrl: liveUrl,
+        onCaption: (segment) => setCaptions((current) => [...current, segment as TranscriptSegment]),
+        onLiveStatus: setLiveStatus,
+        onGap: (gap) => {
+          if (gap.reason.includes("storage"))
+            toast.error("This device could not save part of the recording. Free up storage now.");
+        },
+        onResumed: (gap) => {
+          setGaps((current) => [...current, gap]);
+          const seconds = Math.max(1, Math.round((gap.to_ms - gap.from_ms) / 1000));
+          const message = `Recording resumed. About ${seconds}s (${gap.reason}) was not captured and is marked in the record.`;
+          // Without vibration (iPhone) the notice is the only signal, so it stays until tapped.
+          toast.warning(
+            message,
+            canVibrate()
+              ? { duration: 15_000 }
+              : { duration: Infinity, action: { label: "OK", onClick: () => undefined } },
+          );
+        },
+        onSegmentStored: (index) => {
+          // Roughly once a minute, push finished parts so Stop has little left to send.
+          if ((index + 1) % 6 === 0) void backgroundUpload(choice.preset);
+        },
+      });
+      startedAt.current = Date.now();
+      setElapsed(0);
+      setCapturePreset(choice.preset);
+      setCaptureRoomMode(choice.roomMode);
+      setStarted(true);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Recording could not start.");
+    } finally {
+      setStartingCapture(false);
+    }
+  };
+
+  const importFile = async (file: File, choice: CaptureChoice) => {
+    setStartingCapture(true);
+    setError(null);
+    try {
+      const recording = await importRecordingFile(session.id, file, {
+        preset: choice.preset,
+        roomMode: choice.roomMode,
+      });
+      notifyCaptureChanged();
+      if (await uploadKeptRecording(session.id, recording.track)) {
+        onStopped(await hakiApi.getSession(session.id));
+        return;
+      }
+      setImported("saved");
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "The recording could not be imported.");
+    } finally {
+      setStartingCapture(false);
+    }
+  };
 
   const flag = async (label?: string) => {
     try {
@@ -1526,19 +1675,15 @@ function RecordingScreen({
   const stop = async () => {
     setStoppingNow(true);
     stopping.current = true;
-    if (recorder.current?.state === "recording") {
-      await new Promise<void>((resolve) => {
-        const active = recorder.current;
-        if (!active) {
-          resolve();
-          return;
-        }
-        active.onstop = () => resolve();
-        active.stop();
-      });
+    // Drains live captions and writes the last kept segment before returning.
+    const kept = engine ? await engine.stop().catch(() => null) : null;
+    if (kept) notifyCaptureChanged();
+    if (activeRoomMics.length) {
+      // Room-mic phones see this on their next check (within seconds), stop and send.
+      await roomMicApi.stop(session.id).catch(() => undefined);
+      if (activeRoomMics.some((mic) => !mic.uploaded))
+        toast.info("Room mics are sending their recordings. The record updates when they arrive.");
     }
-    socket.current?.close();
-    stream.current?.getTracks().forEach((track) => track.stop());
     try {
       let detail: SessionDetail;
       if (session.source === "omi") {
@@ -1547,20 +1692,22 @@ function RecordingScreen({
         await hakiApi.finalize(session.id);
       }
       const detectedMode = detectLanguageMix(captions.map((line) => line.text).join(" ")).mode;
+      const keptBlob = kept ? await assembleBlob(session.id, kept.track).catch(() => null) : null;
+      const wantsRefine =
+        session.source === "mic" && shouldAutoSaharaRefine(session.language_hint, detectedMode);
       const shouldRefine =
-        session.source === "mic" &&
-        shouldAutoSaharaRefine(session.language_hint, detectedMode) &&
-        audioChunks.current.length > 0;
+        wantsRefine && Boolean(keptBlob && keptBlob.size > 0 && keptBlob.size <= SAHARA_MAX_BYTES);
+      if (wantsRefine && keptBlob && keptBlob.size > SAHARA_MAX_BYTES)
+        toast.info("Long recording: kept the live captions. Sahara refine handles clips up to about 90 seconds.");
       if (shouldRefine) {
         const health = await hakiApi.health().catch(() => null);
         const intronOn = Boolean(health?.integrations?.["intron"]);
         if (intronOn) {
           setRefiningSahara(true);
-          const blob = new Blob(audioChunks.current, {
-            type: audioChunks.current[0]?.type || "audio/webm",
-          });
+          const blob = keptBlob as Blob;
+          const extension = EXTENSIONS[kept?.container ?? "webm"] ?? "webm";
           try {
-            detail = await hakiApi.finalizeAsr(session.id, blob, "recording.webm", detectedMode);
+            detail = await hakiApi.finalizeAsr(session.id, blob, `recording.${extension}`, detectedMode);
             toast.success(
               detectedMode === "code-switch" || detectedMode === "multilingual"
                 ? "Code-switching detected — transcript refined with Intron Sahara"
@@ -1586,6 +1733,9 @@ function RecordingScreen({
       } else {
         detail = await hakiApi.getSession(session.id);
       }
+      if (kept && (await uploadKeptRecording(session.id, kept.track))) {
+        detail = await hakiApi.getSession(session.id).catch(() => detail);
+      }
       onStopped(detail);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "The session could not be loaded.");
@@ -1594,8 +1744,54 @@ function RecordingScreen({
     }
   };
 
+  if (session.source === "mic" && !started) {
+    return (
+      <div className="relative flex min-h-[100svh] flex-col overflow-hidden bg-primary text-primary-foreground">
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_18%,oklch(1_0_0/0.08),transparent_42%)]" />
+        <header className="relative z-10 flex items-center justify-between gap-3 border-b border-primary-foreground/15 px-4 py-3 sm:px-8 sm:py-4">
+          <img src={logoAsset} alt="HakiScribe" className="h-11 w-auto object-contain" />
+          <span className="rounded-full border border-primary-foreground/20 bg-primary-foreground/10 px-3 py-1 text-xs">
+            Not recording yet
+          </span>
+        </header>
+        <main className="relative z-10 mx-auto w-full max-w-3xl flex-1 px-4 py-5 sm:px-8 sm:py-8">
+          <p className="text-center text-sm text-primary-foreground/70">{session.title}</p>
+          <h1 className="mt-1 text-center font-serif text-2xl sm:text-3xl">Set up the room</h1>
+          <div className="mt-6">
+            {imported ? (
+              <div className="mx-auto max-w-xl rounded-lg border border-primary-foreground/15 bg-primary-foreground/5 p-4 text-center text-sm leading-6">
+                <p className="font-semibold">
+                  {imported === "uploaded"
+                    ? "Recording imported, verified and saved to this session."
+                    : "Recording imported and saved on this device. It uploads on Wi-Fi, or tap Upload now below."}
+                </p>
+                <p className="mt-2 text-primary-foreground/70">
+                  The record transcript, with speakers, is built as soon as the upload is verified. The file is
+                  safe on this device until then.
+                </p>
+              </div>
+            ) : engine ? (
+              <CaptureSetup
+                engine={engine}
+                starting={startingCapture}
+                onStart={(choice) => void startCapture(choice)}
+                onImport={(file, choice) => void importFile(file, choice)}
+              />
+            ) : (
+              <p className="text-center text-sm text-primary-foreground/80">
+                This browser cannot record here. Use a current Chrome, Edge or Safari, or the HakiScribe app.
+              </p>
+            )}
+          </div>
+          {error && <p className="mt-4 text-center text-sm text-primary-foreground">{error}</p>}
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div className="relative flex min-h-[100svh] flex-col overflow-hidden bg-primary text-primary-foreground">
+      {dimmed ? <DarkRecordingScreen elapsed={elapsed} gaps={gaps.length} onWake={() => setDimmed(false)} /> : null}
       <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_18%,oklch(1_0_0/0.08),transparent_42%)]" />
       <header className="relative z-10 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-b border-primary-foreground/15 px-4 py-3 sm:px-8 sm:py-4">
         <img src={logoAsset} alt="HakiScribe" className="h-11 w-auto object-contain" />
@@ -1609,6 +1805,18 @@ function RecordingScreen({
           <span className="inline-flex items-center gap-2 rounded-full border border-primary-foreground/20 bg-primary-foreground/10 px-3 py-1 text-xs">
             <span className="size-2 animate-live-dot rounded-full bg-action" /> Recording
           </span>
+          {capturePreset ? (
+            <span className="inline-flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 px-3 py-1 text-[10px] sm:text-xs">
+              {RECORDING_PRESETS[capturePreset].label}
+              {liveStatus === "live"
+                ? " · Live captions"
+                : liveStatus === "reconnecting"
+                  ? " · Captions reconnecting, still recording"
+                  : liveStatus === "connecting"
+                    ? " · Connecting"
+                    : " · Captions off, still recording"}
+            </span>
+          ) : null}
         </div>
       </header>
       <main className="relative z-10 mx-auto flex w-full max-w-3xl flex-1 flex-col px-4 py-5 sm:px-8 sm:py-8">
@@ -1647,6 +1855,48 @@ function RecordingScreen({
             />
           ))}
         </div>
+        {engine ? (
+          <div className="mx-auto mb-4 flex w-full max-w-md items-center gap-3">
+            <LevelMeter level={level} className="flex-1" />
+            <Button
+              variant="quiet"
+              size="sm"
+              className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20"
+              onClick={() => setDimmed(true)}
+            >
+              <Moon /> Dark screen
+            </Button>
+            <Button
+              variant="quiet"
+              size="sm"
+              className="border-primary-foreground/20 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20"
+              onClick={() => setMicsOpen(true)}
+            >
+              <QrCode /> Room mics
+              {activeRoomMics.length ? (
+                <span className="ml-0.5 rounded-full bg-primary-foreground/20 px-1.5 text-[10px] tabular-nums">
+                  {activeRoomMics.length}
+                </span>
+              ) : null}
+            </Button>
+          </div>
+        ) : null}
+        {engine ? (
+          <RoomMicsSheet
+            sessionId={session.id}
+            roomMode={captureRoomMode}
+            preset={capturePreset}
+            open={micsOpen}
+            onOpenChange={setMicsOpen}
+            list={roomMics.data}
+            onChanged={roomMics.refresh}
+          />
+        ) : null}
+        {gaps.length ? (
+          <p className="mb-3 text-center text-xs text-primary-foreground/70">
+            {gaps.length} interruption{gaps.length === 1 ? "" : "s"} marked in the record
+          </p>
+        ) : null}
         <div className="mb-3 flex flex-wrap justify-center gap-2">
           {flagLabels.map((label) => (
             <Button
@@ -1767,15 +2017,28 @@ function FlowHeader({ step, title, copy }: { step: string; title: string; copy: 
   );
 }
 
-function SpeakerScreen({ session, onNext }: { session: SessionDetail; onNext: () => void }) {
-  const speakers = useMemo(
-    () =>
-      Array.from(
-        new Set(session.transcript.map((s) => s.speaker).filter((s): s is string => Boolean(s))),
-      ),
-    [session.transcript],
-  );
-  const [mapping, setMapping] = useState<Record<string, string>>({});
+function SpeakerScreen({
+  session,
+  onNext,
+  onRecordReady,
+}: {
+  session: SessionDetail;
+  onNext: () => void;
+  onRecordReady: () => void;
+}) {
+  const summaries = useMemo(() => summarizeSpeakers(session.transcript), [session.transcript]);
+  const suggestions = session.record_pass?.meta?.role_suggestions ?? {};
+  const speakerPositions = session.record_pass?.meta?.speaker_positions ?? {};
+  const capture = (session.capture ?? {}) as { room_mode?: string; tracks?: Record<string, unknown> };
+  const roles = rolesForRoom(capture.room_mode);
+  const hasRecording = Boolean(capture.tracks?.["primary"]);
+  const [choices, setChoices] = useState<Record<string, SpeakerChoice>>({});
+  const choose = (speaker: string, patch: Partial<SpeakerChoice>) =>
+    setChoices((current) => ({
+      ...current,
+      [speaker]: { name: current[speaker]?.name ?? "", role: current[speaker]?.role ?? null, ...patch },
+    }));
+  const mapping = buildSpeakerLabels(choices);
   const mutation = useMutation({
     mutationFn: () => hakiApi.updateSpeakers(session.id, mapping),
     onSuccess: onNext,
@@ -1787,30 +2050,93 @@ function SpeakerScreen({ session, onNext }: { session: SessionDetail; onNext: ()
         <FlowHeader
           step="Verify the record"
           title="Who was speaking?"
-          copy="Names entered here flow into legal documents. Review them deliberately, or keep the original labels."
+          copy="Names and roles entered here flow into the record and legal documents. Listen, check the suggestion, then confirm each one deliberately."
         />
+        <RecordPassBanner session={session} onReady={onRecordReady} />
         <div className="chamber-card divide-y divide-border overflow-hidden rounded-xl border border-border">
-          {speakers.map((speaker) => (
-            <div
-              key={speaker}
-              className="grid gap-2 px-4 py-5 sm:grid-cols-[10rem_1fr] sm:items-center"
-            >
-              <label className="text-sm font-semibold" htmlFor={`speaker-${speaker}`}>
-                {speaker}
-              </label>
-              <Input
-                id={`speaker-${speaker}`}
-                className="h-11 bg-background"
-                placeholder="Type their real name"
-                value={mapping[speaker] ?? ""}
-                onChange={(event) =>
-                  setMapping((current) => ({ ...current, [speaker]: event.target.value }))
-                }
-              />
-            </div>
-          ))}
+          {summaries.map(({ speaker, passages, talkMs, sample }) => {
+            const suggestion = suggestions[speaker];
+            const choice = choices[speaker];
+            return (
+              <div key={speaker} className="space-y-3 px-4 py-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold">{speaker}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {passages} passage{passages === 1 ? "" : "s"} · {formatDuration(talkMs)} speaking
+                    </p>
+                    {speakerPositions[speaker] ? (
+                      <p className="mt-0.5 inline-flex items-center gap-1 text-xs text-muted-foreground">
+                        <QrCode className="size-3" /> Mostly heard on the{" "}
+                        {roomMicPositionLabel(speakerPositions[speaker].position)} mic
+                      </p>
+                    ) : null}
+                  </div>
+                  {sample && hasRecording ? (
+                    <ListenButton
+                      sessionId={session.id}
+                      startMs={sample.recStartMs}
+                      endMs={sample.recEndMs}
+                      track={sample.track}
+                    />
+                  ) : null}
+                </div>
+                {suggestion && !choice?.role ? (
+                  <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs leading-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Suggested: <strong>{suggestion.label}</strong>{" "}
+                        <span className="text-muted-foreground">({suggestion.confidence} confidence)</span>
+                      </span>
+                      <Button size="sm" variant="quiet" onClick={() => choose(speaker, { role: suggestion.role })}>
+                        Use this role
+                      </Button>
+                    </div>
+                    {suggestion.evidence
+                      .filter((item, index, all) => all.findIndex((other) => other.text === item.text) === index)
+                      .slice(0, 2)
+                      .map((item, index) => (
+                      <p key={index} className="mt-1 text-muted-foreground">
+                        {item.start_ms === null
+                          ? `Because: ${item.text}`
+                          : `Because at ${formatDuration(item.start_ms)} they said “${item.text}”`}
+                      </p>
+                    ))}
+                  </div>
+                ) : null}
+                <div className="grid gap-2 sm:grid-cols-[14rem_1fr]">
+                  <select
+                    aria-label={`Role for ${speaker}`}
+                    value={choice?.role ?? ""}
+                    onChange={(event) => choose(speaker, { role: event.target.value || null })}
+                    className="h-11 rounded-md border border-input bg-background px-3 text-sm outline-none focus:ring-1 focus:ring-ring"
+                  >
+                    <option value="">Role…</option>
+                    {roles.map((role) => (
+                      <option key={role.id} value={role.id}>
+                        {role.label}
+                      </option>
+                    ))}
+                  </select>
+                  <Input
+                    id={`speaker-${speaker}`}
+                    aria-label={`Name for ${speaker}`}
+                    className="h-11 bg-background"
+                    placeholder="Their name, e.g. Hon. Lady Justice Mugo"
+                    value={choice?.name ?? ""}
+                    onChange={(event) => choose(speaker, { name: event.target.value })}
+                  />
+                </div>
+                {mapping[speaker] ? (
+                  <p className="text-xs text-muted-foreground">
+                    Will appear in the record as <strong className="text-foreground">{mapping[speaker]}</strong>
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
-        {!speakers.length && (
+        {!summaries.length && (
           <p className="chamber-card rounded-xl border border-dashed border-border py-8 text-center text-muted-foreground">
             No speaker labels were found. You can continue to the transcript check.
           </p>
@@ -1825,9 +2151,9 @@ function SpeakerScreen({ session, onNext }: { session: SessionDetail; onNext: ()
           <Button
             className="h-11"
             onClick={() => mutation.mutate()}
-            disabled={mutation.isPending || !Object.values(mapping).some((name) => name.trim())}
+            disabled={mutation.isPending || !Object.keys(mapping).length}
           >
-            {mutation.isPending ? "Saving…" : "Save names"}
+            {mutation.isPending ? "Saving…" : "Save speakers"}
           </Button>
         </div>
       </main>

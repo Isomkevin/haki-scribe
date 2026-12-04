@@ -33,6 +33,11 @@ class Session(BaseModel):
     # Set when live captions look code-switched / multilingual (heuristic LID).
     detected_language: Optional[str] = None
     status: SessionStatus = SessionStatus.recording
+    # How the audio was captured (preset, device, input, processing, hashes) —
+    # set when a recording track is completed. See RecordingManifest.
+    capture: Optional[dict[str, Any]] = None
+    # Record pass (full recording → record transcript with speakers); see record_pass_jobs.
+    record_pass: Optional[dict[str, Any]] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
 
@@ -47,6 +52,39 @@ class TranscriptSegment(BaseModel):
     confidence: Optional[float] = None
     source_raw: Optional[dict[str, Any]] = None
     redacted: bool = False  # excluded from detection — privilege/off-record control
+
+
+class CaptureGap(BaseModel):
+    from_ms: int
+    to_ms: int
+    reason: str = ""
+
+
+class RecordingManifest(BaseModel):
+    """Sent by the capture device when a recording track is finished.
+
+    Everything a reviewer needs to say how the record was made.
+    """
+
+    container: str  # pcm_s16le | webm | ogg | mp4
+    codec: Optional[str] = None  # e.g. "opus", "aac", "pcm"
+    sample_rate: Optional[int] = None
+    bitrate: Optional[int] = None
+    preset: str  # data_saver | standard | court_record
+    room_mode: Optional[str] = None  # courtroom | chambers | meeting | virtual
+    position: str = "primary"
+    duration_ms: int = 0
+    # When recording started, on the server's clock (device clock + measured offset):
+    # lines room-mic tracks up with the primary before audio cross-correlation refines it.
+    started_at_server_ms: Optional[int] = None
+    segment_sha256: list[str]
+    gaps: list[CaptureGap] = []
+    device: dict[str, Any] = {}  # input label/kind, user agent / platform, engine
+    processing: dict[str, Any] = {}  # echoCancellation / noiseSuppression / autoGainControl as applied
+
+
+class RecordPassRequest(BaseModel):
+    track: str = "primary"
 
 
 class FlaggedMoment(BaseModel):

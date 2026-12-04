@@ -42,6 +42,7 @@ from app.routers import (
     internal,
     matters,
     news,
+    room_mics,
     sessions,
     omi_webhook,
     organisations,
@@ -114,6 +115,8 @@ app.include_router(organisations.router, prefix="/organisations", tags=["organis
 app.include_router(production_actions.router, prefix="/production", tags=["production-actions"])
 app.include_router(production_chats.router, prefix="/production", tags=["production-chats"])
 app.include_router(production_sessions.router, prefix="/production", tags=["production"])
+# Room mics by QR: phones join with a signed, session-scoped token (both modes).
+app.include_router(room_mics.join_router, prefix="/join", tags=["room-mics"])
 # Trigger.dev relays must reach the backend in both modes.
 app.include_router(internal.router, prefix="/internal", tags=["internal"])
 # Zoom/Teams webhooks are signed; production resolves tenant via ZOOM_HOST_ORG_MAP.
@@ -128,6 +131,7 @@ if not production_auth_enabled_flag:
     # mounts them, so a missed UI migration cannot cross the tenant boundary.
     app.include_router(auth.router, prefix="/auth", tags=["auth"])
     app.include_router(sessions.router, prefix="/sessions", tags=["sessions"])
+    app.include_router(room_mics.owner_router, prefix="/sessions", tags=["room-mics"])
     app.include_router(stream.router, prefix="/sessions", tags=["stream"])
     app.include_router(actions.router, prefix="/sessions", tags=["actions"])
     app.include_router(chats.router, prefix="/sessions", tags=["chats"])

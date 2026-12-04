@@ -1,4 +1,11 @@
 import type { SessionSource } from "@/lib/hakiscribe";
+import {
+  isRecordingPreset,
+  isRoomMode,
+  ROOM_MODES,
+  type RecordingPreset,
+  type RoomMode,
+} from "@/lib/capture/presets";
 
 export const SETTINGS_SECTIONS = ["profile", "workspace", "usage", "security", "connectors", "ai", "backend", "about"] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
@@ -74,6 +81,12 @@ export interface WorkspaceDefaults {
   defaultLanguage: string;
   defaultSource: SessionSource;
   useDemoData: boolean;
+  /** Last room the user recorded in; drives processing defaults. */
+  captureRoomMode: RoomMode;
+  /** "auto" = the room's default (Courtroom → Court record). */
+  capturePreset: RecordingPreset | "auto";
+  /** Preferred microphone deviceId on this device ("" = system default). */
+  captureInputId: string;
 }
 
 export interface WorkspaceSettings {
@@ -94,6 +107,9 @@ export const defaultWorkspaceSettings = (): WorkspaceSettings => ({
     defaultLanguage: "code-switch",
     defaultSource: "mic",
     useDemoData: true,
+    captureRoomMode: "meeting",
+    capturePreset: "auto",
+    captureInputId: "",
   },
 });
 
@@ -124,6 +140,17 @@ export function loadWorkspaceSettings(): WorkspaceSettings {
           typeof parsed.workspace?.useDemoData === "boolean"
             ? parsed.workspace.useDemoData
             : defaults.workspace.useDemoData,
+        captureRoomMode: isRoomMode(parsed.workspace?.captureRoomMode)
+          ? parsed.workspace.captureRoomMode
+          : defaults.workspace.captureRoomMode,
+        capturePreset:
+          parsed.workspace?.capturePreset === "auto" || isRecordingPreset(parsed.workspace?.capturePreset)
+            ? parsed.workspace.capturePreset
+            : defaults.workspace.capturePreset,
+        captureInputId:
+          typeof parsed.workspace?.captureInputId === "string"
+            ? parsed.workspace.captureInputId
+            : defaults.workspace.captureInputId,
       },
     };
   } catch {
@@ -147,4 +174,14 @@ export function setDemoDataEnabled(enabled: boolean) {
     ...settings,
     workspace: { ...settings.workspace, useDemoData: enabled },
   });
+}
+
+/** The recording preset to use for a room, honouring an explicit user choice. */
+export function resolveCapturePreset(room: RoomMode, choice: RecordingPreset | "auto"): RecordingPreset {
+  return choice === "auto" ? ROOM_MODES[room].defaultPreset : choice;
+}
+
+export function saveCaptureDefaults(patch: Partial<Pick<WorkspaceDefaults, "captureRoomMode" | "capturePreset" | "captureInputId">>) {
+  const settings = loadWorkspaceSettings();
+  saveWorkspaceSettings({ ...settings, workspace: { ...settings.workspace, ...patch } });
 }

@@ -1,15 +1,33 @@
 import uuid
+from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.models.schemas import TranscriptSegment
-from app.services import storage, transcription
+from app.services import live_stream, storage, transcription
+from app.services.transcription import TranscriptionResult
 
 router = APIRouter()
 
 
+def live_speaker(result: TranscriptionResult, previous: list[TranscriptSegment]) -> str:
+    """Live captions are provisional: speakers are settled by the post-Stop pass.
+
+    Use a provider label when one is returned, else carry the last label.
+    """
+    if isinstance(result.raw, dict):
+        label = result.raw.get("speaker") or result.raw.get("speaker_label")
+        if label:
+            return str(label)
+    return previous[-1].speaker if previous and previous[-1].speaker else "Speaker 1"
+
+
 @router.websocket("/{session_id}/stream")
 async def stream_audio(websocket: WebSocket, session_id: uuid.UUID):
+    """Live captions. Protocol v2 (PCM frames + VAD) — see services/live_audio.py.
+
+    Older clients that send MediaRecorder blobs still work (protocol v1).
+    """
     await websocket.accept()
 
     detail = storage.get_session(session_id)
@@ -17,43 +35,25 @@ async def stream_audio(websocket: WebSocket, session_id: uuid.UUID):
         await websocket.close(code=4404)
         return
 
-    provider = transcription.get_provider()
-    elapsed_ms = 0
+    async def emit(start_ms: int, end_ms: int, text: str, result: TranscriptionResult, extra: dict[str, Any]):
+        segment = TranscriptSegment(
+            session_id=session_id,
+            speaker=live_speaker(result, storage.get_transcript(session_id)),
+            text=text,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            confidence=result.confidence,
+            source_raw={**(result.raw or {}), **extra},
+        )
+        storage.append_segment(session_id, segment)
+        return segment.model_dump(mode="json")
 
     try:
-        while True:
-            # Client sends raw audio chunk bytes (e.g. ~2-3s of WAV/PCM).
-            # Chunk size is a client-side decision — smaller chunks feel
-            # more "live" but cost more per-chunk overhead.
-            audio_bytes = await websocket.receive_bytes()
-            chunk_ms = 3000  # assumes the client sends fixed ~3s chunks
-
-            result = await provider.transcribe_chunk(audio_bytes, language_hint=detail.language_hint)
-            if not (result.text or "").strip():
-                elapsed_ms += chunk_ms
-                continue
-
-            speaker = None
-            if isinstance(result.raw, dict):
-                speaker = result.raw.get("speaker") or result.raw.get("speaker_label")
-            if not speaker:
-                existing = storage.get_transcript(session_id)
-                speaker = existing[-1].speaker if existing and existing[-1].speaker else "Speaker 1"
-
-            segment = TranscriptSegment(
-                session_id=session_id,
-                speaker=speaker,
-                text=result.text.strip(),
-                start_ms=elapsed_ms,
-                end_ms=elapsed_ms + chunk_ms,
-                confidence=result.confidence,
-                source_raw=result.raw,
-            )
-            storage.append_segment(session_id, segment)
-            elapsed_ms += chunk_ms
-
-            # Push the partial transcript straight back to the client.
-            await websocket.send_json(segment.model_dump(mode="json"))
-
+        await live_stream.serve(
+            websocket,
+            provider=transcription.get_provider(),
+            language_hint=detail.language_hint,
+            emit=emit,
+        )
     except WebSocketDisconnect:
         pass

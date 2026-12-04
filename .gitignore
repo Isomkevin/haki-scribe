@@ -109,3 +109,11 @@ $RECYCLE.BIN/
 *.sw?
 
 reference/
+
+# Speaker diarization models (fetched at build: python -m app.services.diarization --fetch-models)
+hakiscribe-backend/models/
+
+# Browser check outputs
+scripts/e2e-capture/out/
+scripts/e2e-capture/*.png
+scripts/e2e-capture/*.wav

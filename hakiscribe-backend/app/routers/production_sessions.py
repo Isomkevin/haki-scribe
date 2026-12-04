@@ -6,10 +6,12 @@ routes never read from the in-memory demo store and always verify firm context.
 from __future__ import annotations
 
 import uuid
+import asyncio
 import os
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.models.schemas import (
@@ -17,6 +19,8 @@ from app.models.schemas import (
     DetectedAction,
     FlagCreate,
     FlaggedMoment,
+    RecordingManifest,
+    RecordPassRequest,
     SegmentRedactRequest,
     Session,
     SessionCreate,
@@ -27,7 +31,8 @@ from app.models.schemas import (
 )
 from app.services.production_auth import require_csrf
 from app.services.production_auth import require_production_user
-from app.services import transcription
+from app.services import live_stream, record_pass_jobs, room_mics, session_recordings, transcription
+from app.routers.stream import live_speaker
 from app.services.tenant_context import (
     production_client,
     require_organisation,
@@ -38,7 +43,8 @@ from app.services.tenant_context import (
 
 router = APIRouter()
 
-RecordType = Literal["segment", "flag", "action", "result", "chat", "contact"]
+# "capture" and "record_pass" need migration 006 (adds it to the haki_session_records check constraint).
+RecordType = Literal["segment", "flag", "action", "result", "chat", "contact", "capture", "record_pass"]
 
 
 class WorkspaceCreate(BaseModel):
@@ -83,6 +89,8 @@ def session_detail(client, row: dict[str, Any]) -> SessionDetail:
     flags: list[FlaggedMoment] = []
     actions: dict[str, DetectedAction] = {}
     results: dict[str, ActionResult] = {}
+    capture: dict[str, Any] | None = None
+    record_pass_state: dict[str, Any] | None = None
     for record in response.data or []:
         payload = record.get("payload") or {}
         try:
@@ -97,12 +105,26 @@ def session_detail(client, row: dict[str, Any]) -> SessionDetail:
             elif record["record_type"] == "result":
                 result = ActionResult(**payload)
                 results[str(result.action_id)] = result
+            elif record["record_type"] == "record_pass":
+                record_pass_state = payload
+            elif record["record_type"] == "capture":
+                kind = payload.get("kind")
+                if kind == "room_mic":
+                    capture = room_mics.merge_entry(capture, payload["entry"])
+                elif kind == "room_mic_revoked":
+                    capture = room_mics.merge_revoked(capture, payload["nonce"])
+                elif kind == "room_mics_state":
+                    capture = {**(capture or {}), "room_mics_state": payload["state"]}
+                else:
+                    capture = session_recordings.merge_capture(
+                        capture, str(payload["track"]), payload["manifest"], payload["stored"]
+                    )
         except (TypeError, ValueError):
             # Corrupt records are retained for audit but never crash a user's
             # workspace view; operational monitoring should investigate them.
             continue
     return SessionDetail(
-        **_to_session(row).model_dump(), transcript=list(transcript_by_id.values()),
+        **{**_to_session(row).model_dump(), "capture": capture, "record_pass": record_pass_state}, transcript=list(transcript_by_id.values()),
         flagged_moments=flags, detected_actions=list(actions.values()), action_results=list(results.values()),
     )
 
@@ -138,22 +160,16 @@ async def stream_audio(
         return
 
     await websocket.accept()
-    provider = transcription.get_provider()
-    elapsed_ms = 0
+
+    async def emit(start_ms: int, end_ms: int, text: str, result, extra: dict[str, Any]):
+        detail = session_detail(client, row)
+        speaker = live_speaker(result, detail.transcript)
+        segment = TranscriptSegment(session_id=session_id, speaker=speaker, text=text, start_ms=start_ms, end_ms=end_ms, confidence=result.confidence, source_raw={**(result.raw or {}), **extra})
+        append_record(client, session_id, user.id, "segment", segment.model_dump(mode="json"))
+        return segment.model_dump(mode="json")
+
     try:
-        while True:
-            audio_bytes = await websocket.receive_bytes()
-            chunk_ms = 3000
-            result = await provider.transcribe_chunk(audio_bytes, language_hint=row.get("language_hint"))
-            if not (result.text or "").strip():
-                elapsed_ms += chunk_ms
-                continue
-            detail = session_detail(client, row)
-            speaker = detail.transcript[-1].speaker if detail.transcript and detail.transcript[-1].speaker else "Speaker 1"
-            segment = TranscriptSegment(session_id=session_id, speaker=speaker, text=result.text.strip(), start_ms=elapsed_ms, end_ms=elapsed_ms + chunk_ms, confidence=result.confidence, source_raw=result.raw)
-            append_record(client, session_id, user.id, "segment", segment.model_dump(mode="json"))
-            elapsed_ms += chunk_ms
-            await websocket.send_json(segment.model_dump(mode="json"))
+        await live_stream.serve(websocket, provider=transcription.get_provider(), language_hint=row.get("language_hint"), emit=emit)
     except WebSocketDisconnect:
         return
 
@@ -355,3 +371,295 @@ async def list_session_records(session_id: uuid.UUID, context=Depends(require_or
     require_session_access(client, session_id, organisation_id, user.id)
     response = client.table("haki_session_records").select("*").eq("session_id", str(session_id)).order("created_at").execute()
     return response.data or []
+
+
+# ---------------------------------------------------------------------------
+# Durable session recordings for firms (capture protocol v2).
+# Same contract as /sessions/{id}/recording/*, plus: verified firm membership,
+# CSRF on writes, storage under orgs/<firm>/, append-only "capture" record and
+# an audit event when a recording is completed.
+# ---------------------------------------------------------------------------
+
+
+def _scope(context) -> tuple[Any, uuid.UUID, Any]:
+    user, organisation_id = context
+    return user, organisation_id, production_client()
+
+
+@router.put("/{session_id}/recording/{track}/segments/{index}")
+async def upload_recording_segment(
+    session_id: uuid.UUID,
+    track: str,
+    index: int,
+    request: Request,
+    x_content_sha256: str = Header(..., alias="X-Content-SHA256"),
+    context=Depends(require_organisation),
+    _csrf: None = Depends(require_csrf),
+):
+    user, organisation_id, client = _scope(context)
+    require_session_access(client, session_id, organisation_id, user.id)
+    data = await request.body()
+    try:
+        return session_recordings.save_segment(
+            session_id, track, index, data, x_content_sha256, scope=str(organisation_id)
+        )
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/recording/{track}/segments")
+async def list_recording_segments(session_id: uuid.UUID, track: str, context=Depends(require_organisation)):
+    user, organisation_id, client = _scope(context)
+    require_session_access(client, session_id, organisation_id, user.id)
+    try:
+        received = session_recordings.received_segments(session_id, track, scope=str(organisation_id))
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"track": track, "received": received}
+
+
+@router.post("/{session_id}/recording/{track}/complete", response_model=SessionDetail)
+async def complete_recording(
+    session_id: uuid.UUID,
+    track: str,
+    manifest: RecordingManifest,
+    context=Depends(require_organisation),
+    _csrf: None = Depends(require_csrf),
+):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    manifest_json = manifest.model_dump(mode="json")
+    try:
+        stored = session_recordings.complete(session_id, track, manifest_json, scope=str(organisation_id))
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    stored.pop("path", None)
+    append_record(client, session_id, user.id, "capture", {"track": track, "manifest": manifest_json, "stored": stored})
+    client.table("haki_audit_events").insert({
+        "organisation_id": str(organisation_id),
+        "actor_id": user.id,
+        "event_type": "recording_completed",
+        "target_type": "session",
+        "target_id": str(session_id),
+        "metadata": {
+            "track": track,
+            "preset": manifest.preset,
+            "segments": stored["segments"],
+            "bytes": stored["bytes"],
+            "chain_sha256": stored["chain_sha256"],
+            "file_sha256": stored["file_sha256"],
+            "gaps": len(manifest.gaps),
+        },
+    }).execute()
+    return session_detail(client, row)
+
+
+@router.get("/{session_id}/recording/{track}")
+async def download_recording(session_id: uuid.UUID, track: str, context=Depends(require_organisation)):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    try:
+        path = session_recordings.available_recording(
+            session_id, track, session_detail(client, row).capture, scope=str(organisation_id)
+        )
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="No completed recording for this track")
+    client.table("haki_audit_events").insert({
+        "organisation_id": str(organisation_id),
+        "actor_id": user.id,
+        "event_type": "recording_downloaded",
+        "target_type": "session",
+        "target_id": str(session_id),
+        "metadata": {"track": track},
+    }).execute()
+    media = session_recordings.MEDIA_TYPES.get(path.suffix.lstrip("."), "application/octet-stream")
+    return FileResponse(path, media_type=media, filename=f"{session_id}-{track}{path.suffix}")
+
+
+# ---------------------------------------------------------------------------
+# Record pass for firms: full verified recording → record transcript.
+# ---------------------------------------------------------------------------
+
+
+class _FirmRecordPass:
+    def __init__(self, client, row: dict[str, Any], user, organisation_id):
+        self.client = client
+        self.row = row
+        self.user = user
+        self.organisation_id = organisation_id
+        self.session_id = uuid.UUID(str(row["id"]))
+
+    def recording_path(self, track: str):
+        return session_recordings.available_recording(
+            self.session_id, track, self._detail().capture, scope=str(self.organisation_id)
+        )
+
+    def _detail(self) -> SessionDetail:
+        return session_detail(self.client, self.row)
+
+    def context(self) -> dict[str, Any]:
+        return record_pass_jobs.capture_context(self._detail().capture, self.row.get("language_hint"))
+
+    def get_state(self) -> Optional[dict[str, Any]]:
+        response = (
+            self.client.table("haki_session_records").select("payload").eq("session_id", str(self.session_id))
+            .eq("record_type", "record_pass").order("created_at", desc=True).limit(1).execute()
+        )
+        rows = response.data or []
+        return rows[0]["payload"] if rows else None
+
+    def save_state(self, state: dict[str, Any]) -> None:
+        append_record(self.client, self.session_id, self.user.id, "record_pass", state)
+
+    def write_transcript(self, segments: list[TranscriptSegment]) -> None:
+        # The record transcript replaces live captions as a whole (as hearing processing does).
+        self.client.table("haki_session_records").delete().eq("session_id", str(self.session_id)).eq(
+            "record_type", "segment"
+        ).execute()
+        rows = [
+            {"session_id": str(self.session_id), "record_type": "segment", "payload": seg.model_dump(mode="json"), "created_by": self.user.id}
+            for seg in segments
+        ]
+        for start in range(0, len(rows), 500):
+            self.client.table("haki_session_records").insert(rows[start : start + 500]).execute()
+        self.client.table("haki_sessions").update({"status": SessionStatus.ready.value}).eq("id", str(self.session_id)).execute()
+
+    def audit(self, event: str, meta: dict[str, Any]) -> None:
+        self.client.table("haki_audit_events").insert({
+            "organisation_id": str(self.organisation_id), "actor_id": self.user.id, "event_type": event,
+            "target_type": "session", "target_id": str(self.session_id), "metadata": meta,
+        }).execute()
+
+
+@router.post("/{session_id}/record-pass", status_code=202)
+async def start_record_pass(
+    session_id: uuid.UUID,
+    payload: Optional[RecordPassRequest] = None,
+    context=Depends(require_organisation),
+    _csrf: None = Depends(require_csrf),
+):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    try:
+        return record_pass_jobs.start(_FirmRecordPass(client, row, user, organisation_id), track=(payload.track if payload else "primary"))
+    except (record_pass_jobs.AlreadyRunning, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/record-pass")
+async def record_pass_status(session_id: uuid.UUID, context=Depends(require_organisation)):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    return record_pass_jobs.current_state(_FirmRecordPass(client, row, user, organisation_id)) or {"state": "none"}
+
+
+@router.get("/{session_id}/recording/{track}/clip")
+async def recording_clip(
+    session_id: uuid.UUID,
+    track: str,
+    start_ms: int,
+    end_ms: int,
+    context=Depends(require_organisation),
+):
+    """A few seconds of the kept recording (speaker samples). Not audited: clips are capped at 15 s."""
+    from fastapi import Response
+
+    from app.services import audio_decode
+
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    if start_ms < 0 or end_ms < 0:
+        raise HTTPException(status_code=400, detail="start_ms and end_ms must be positive")
+    try:
+        path = session_recordings.available_recording(
+            session_id, track, session_detail(client, row).capture, scope=str(organisation_id)
+        )
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="No completed recording for this track")
+    try:
+        data = await asyncio.to_thread(audio_decode.clip_wav, path, start_ms, end_ms)
+    except audio_decode.DecodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return Response(content=data, media_type="audio/wav", headers={"Cache-Control": "private, max-age=300"})
+
+
+# ---------------------------------------------------------------------------
+# Room mics by QR for firms (join routes: app/routers/room_mics.py).
+# Registry entries are append-only "capture" records; issuing and revoking are audited.
+# ---------------------------------------------------------------------------
+
+
+def _audit(client, organisation_id, user_id, event: str, session_id: uuid.UUID, meta: dict[str, Any]) -> None:
+    client.table("haki_audit_events").insert({
+        "organisation_id": str(organisation_id), "actor_id": user_id, "event_type": event,
+        "target_type": "session", "target_id": str(session_id), "metadata": meta,
+    }).execute()
+
+
+@router.post("/{session_id}/room-mics", status_code=201)
+async def create_room_mic(session_id: uuid.UUID, payload: "RoomMicRequest", context=Depends(require_organisation),
+                          _csrf: None = Depends(require_csrf)):
+    from app.routers.room_mics import new_entry, with_qr
+
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    capture = session_detail(client, row).capture
+    try:
+        entry = new_entry(capture, session_id, payload, organisation_id=str(organisation_id), owner_id=user.id)
+    except room_mics.JoinError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    append_record(client, session_id, user.id, "capture", {"kind": "room_mic", "entry": entry})
+    if room_mics.state(capture) == "stopped":
+        append_record(client, session_id, user.id, "capture", {"kind": "room_mics_state", "state": "recording"})
+    _audit(client, organisation_id, user.id, "room_mic_issued", session_id, {"track": entry["track"], "position": entry["position"]})
+    return with_qr(entry)
+
+
+@router.get("/{session_id}/room-mics")
+async def list_room_mics(session_id: uuid.UUID, context=Depends(require_organisation)):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    capture = session_detail(client, row).capture
+    return {"state": room_mics.state(capture),
+            "mics": [room_mics.public_entry(e, capture) for e in room_mics.registry(capture).values()]}
+
+
+@router.get("/{session_id}/room-mics/{nonce}/qr")
+async def room_mic_qr(session_id: uuid.UUID, nonce: str, context=Depends(require_organisation)):
+    from app.routers.room_mics import with_qr
+
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    entry = room_mics.registry(session_detail(client, row).capture).get(nonce)
+    if not entry or entry.get("revoked"):
+        raise HTTPException(status_code=404, detail="Room mic not found")
+    return with_qr(entry)
+
+
+@router.post("/{session_id}/room-mics/stop")
+async def stop_room_mics(session_id: uuid.UUID, context=Depends(require_organisation), _csrf: None = Depends(require_csrf)):
+    user, organisation_id, client = _scope(context)
+    require_session_access(client, session_id, organisation_id, user.id)
+    append_record(client, session_id, user.id, "capture", {"kind": "room_mics_state", "state": "stopped"})
+    return {"state": "stopped"}
+
+
+@router.delete("/{session_id}/room-mics/{nonce}")
+async def revoke_room_mic(session_id: uuid.UUID, nonce: str, context=Depends(require_organisation),
+                          _csrf: None = Depends(require_csrf)):
+    user, organisation_id, client = _scope(context)
+    row = require_session_access(client, session_id, organisation_id, user.id)
+    if nonce not in room_mics.registry(session_detail(client, row).capture):
+        raise HTTPException(status_code=404, detail="Room mic not found")
+    append_record(client, session_id, user.id, "capture", {"kind": "room_mic_revoked", "nonce": nonce})
+    _audit(client, organisation_id, user.id, "room_mic_revoked", session_id, {"nonce": nonce})
+    return {"revoked": nonce}
+
+
+from app.routers.room_mics import RoomMicRequest  # noqa: E402  (annotation used above)

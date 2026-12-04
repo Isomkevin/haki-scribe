@@ -1,0 +1,44 @@
+# Capture & record-pass browser checks
+
+Device-free checks run in headless Chrome. They cover what unit tests can't: real
+microphone APIs, the audio worklet, IndexedDB, MediaRecorder, and the full UI flow.
+
+## 1. Recovery (lock / call / unplugged mic)
+
+```bash
+mkdir -p out && cp ../../public/capture-worklet.js out/
+npx esbuild recovery-harness.ts --bundle --format=esm --outfile=out/harness.js
+echo '<!doctype html><script type="module" src="/harness.js"></script>' > out/index.html
+python recovery_check.py
+```
+Expected on both presets: one gap of about 3 s marked and resumed. After the mic is pulled,
+recording continues. The kept audio is the wall time minus the gap, and the WebM file
+decodes from end to end with no errors (one continuous file).
+
+## 2. Full flow (setup → record → Stop → record pass → Speakers)
+
+```bash
+# multi-speaker test clip (sherpa-onnx's 4-speaker sample)
+curl -L -o four-speakers.wav https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/0-four-speakers-zh.wav
+(cd ../../hakiscribe-backend && python -m app.services.diarization --fetch-models)
+uvicorn fake_backend:app --port 8000          # real API, scripted transcription (no keys)
+VITE_API_BASE_URL=http://127.0.0.1:8000 npx vite dev --port 3000   # from the repo root
+python full_flow.py four-speakers.wav
+```
+Expected: the record pass finishes; 4 speakers are told apart with role suggestions; Listen plays a sample.
+Screenshots are written next to the script.
+
+## 3. Room mics by QR (two phones)
+
+Two browsers, each with its own fake mic: `primary.wav` (everyone, far away) and `witness.wav`
+(one speaker close up, starting 15 s into the primary). Build them from the four-speaker clip
+with the generator in `tests/test_multitrack.py` (same gains), then with the two servers above:
+
+```bash
+HAKISCRIBE_JOIN_SECRET=e2e uvicorn fake_backend:app --port 8000
+python room_mic_flow.py primary.wav witness.wav
+```
+Expected: the owner sees the witness phone as Recording; after Stop the room mic sends by itself
+("Done, thank you"); alignment ≈ 15 000 ms with confidence > 0.8; one speaker is "Mostly heard on
+the Witness box mic" and their passages use that mic.
+

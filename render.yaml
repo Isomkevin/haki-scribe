@@ -5,7 +5,8 @@ services:
     plan: free
     region: frankfurt
     rootDir: hakiscribe-backend
-    buildCommand: pip install -r requirements.txt
+    # Diarization models (~30 MB) are fetched at build time, not committed.
+    buildCommand: pip install -r requirements.txt && python -m app.services.diarization --fetch-models
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
     healthCheckPath: /health
     autoDeployTrigger: commit
@@ -31,6 +32,14 @@ services:
         value: openrouter
       - key: ASR_MODEL
         value: openai/whisper-large-v3
+      # Record pass: passages transcribed in parallel, and CPU threads for diarization.
+      # Signs room-mic join links (QR). Generated once; rotating it invalidates open links.
+      - key: HAKISCRIBE_JOIN_SECRET
+        generateValue: true
+      - key: HAKISCRIBE_RECORD_PASS_CONCURRENCY
+        value: "4"
+      - key: HAKISCRIBE_DIARIZATION_THREADS
+        value: "2"
       # Fallback when Nebius is not connected. A connected NEBIUS_API_KEY
       # (dashboard or connector) overrides this to "nebius" at runtime —
       # see nebius.select_provider(). Do not set this to nebius here without

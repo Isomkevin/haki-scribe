@@ -119,11 +119,46 @@ export interface Session {
   language_hint: string | null;
   detected_language?: string | null;
   status: SessionStatus;
+  /** How the audio was captured (preset, room, device, processing, stored tracks). */
+  capture?: Record<string, unknown> | null;
+  /** Record pass: full recording → record transcript with speakers. */
+  record_pass?: RecordPassState | null;
   created_at: string;
   updated_at: string;
   matters?: Matter[];
   contacts?: Contact[];
   generated_types?: ActionType[];
+}
+
+export interface RoleSuggestion {
+  role: string;
+  label: string;
+  confidence: "high" | "medium" | "low";
+  score: number;
+  /** Quotes from the transcript, or (source "room_mic", start_ms null) which mic heard them loudest. */
+  evidence: { start_ms: number | null; text: string; source?: string }[];
+}
+
+export interface RecordPassState {
+  state: "none" | "queued" | "running" | "done" | "error";
+  step?: string;
+  progress?: number;
+  detail?: string | null;
+  error?: string | null;
+  started_at?: string;
+  finished_at?: string | null;
+  meta?: {
+    duration_ms?: number;
+    speakers?: number | null;
+    segments?: number;
+    asr_failed?: number;
+    gaps_noted?: number;
+    diarization?: { available?: boolean; backend?: string; reason?: string; speakers?: number };
+    role_suggestions?: Record<string, RoleSuggestion>;
+    /** Room mics: which position each speaker was loudest on. */
+    speaker_positions?: Record<string, { position: string; share: number; margin_db: number }>;
+    tracks?: string[];
+  } | null;
 }
 
 export interface TranscriptSegment {
@@ -135,6 +170,8 @@ export interface TranscriptSegment {
   end_ms: number;
   confidence: number | null;
   redacted: boolean;
+  /** Provider/pass details; record-pass segments carry rec_start_ms/rec_end_ms and kind. */
+  source_raw?: Record<string, unknown> | null;
 }
 
 export interface FlaggedMoment {
@@ -1169,6 +1206,179 @@ export function downloadTextFile(filename: string, contents: string) {
   link.click();
   URL.revokeObjectURL(href);
 }
+
+/**
+ * Durable session recordings (capture protocol v2). Firm accounts use the
+ * tenant-checked /production routes (CSRF on writes, audit on complete).
+ */
+function recordingPath(sessionId: string, track: string, rest = "") {
+  return `${productionAuthEnabled ? "/production" : "/sessions"}/${sessionId}/recording/${track}${rest}`;
+}
+
+export const sessionRecordingApi = {
+  uploadSegment: (sessionId: string, track: string, index: number, data: Blob, sha256: string) =>
+    request<{ index: number; bytes: number; duplicate: boolean }>(
+      recordingPath(sessionId, track, `/segments/${index}`),
+      {
+        method: "PUT",
+        body: data,
+        headers: {
+          ...(productionAuthEnabled ? productionSessionHeaders(true) : {}),
+          "Content-Type": "application/octet-stream",
+          "X-Content-SHA256": sha256,
+        },
+      },
+    ),
+  receivedSegments: async (sessionId: string, track: string) =>
+    (
+      await request<{ received: number[] }>(recordingPath(sessionId, track, "/segments"), {
+        ...(productionAuthEnabled ? { headers: productionSessionHeaders() } : {}),
+      })
+    ).received,
+  complete: (sessionId: string, track: string, manifest: object) =>
+    request<Session>(recordingPath(sessionId, track, "/complete"), {
+      method: "POST",
+      body: JSON.stringify(manifest),
+      ...(productionAuthEnabled ? { headers: productionSessionHeaders(true) } : {}),
+    }),
+};
+
+export const recordPassApi = {
+  start: (sessionId: string, track = "primary") =>
+    request<RecordPassState>(
+      `${productionAuthEnabled ? "/production" : "/sessions"}/${sessionId}/record-pass`,
+      {
+        method: "POST",
+        body: JSON.stringify({ track }),
+        ...(productionAuthEnabled ? { headers: productionSessionHeaders(true) } : {}),
+      },
+    ),
+  status: (sessionId: string) =>
+    request<RecordPassState>(
+      `${productionAuthEnabled ? "/production" : "/sessions"}/${sessionId}/record-pass`,
+      productionAuthEnabled ? { headers: productionSessionHeaders() } : undefined,
+    ),
+  /** A few seconds of the kept recording as WAV (speaker samples). */
+  clip: async (sessionId: string, startMs: number, endMs: number, track = "primary"): Promise<Blob> => {
+    const query = `?start_ms=${Math.max(0, Math.round(startMs))}&end_ms=${Math.max(0, Math.round(endMs))}`;
+    let response: Response;
+    try {
+      response = await fetch(apiUrl(recordingPath(sessionId, track, `/clip${query}`)), {
+        credentials: productionAuthEnabled ? "include" : "same-origin",
+        headers: productionAuthEnabled ? productionSessionHeaders() : {},
+      });
+    } catch {
+      throw new ApiError("We couldn’t reach the recording. Check your connection.");
+    }
+    if (!response.ok) throw new ApiError("This part of the recording isn’t available yet.", response.status);
+    return response.blob();
+  },
+};
+
+export const ROOM_MIC_POSITIONS = [
+  { id: "bench", label: "Bench" },
+  { id: "witness", label: "Witness box" },
+  { id: "counsel_applicant", label: "Counsel (applicant / prosecution)" },
+  { id: "counsel_respondent", label: "Counsel (respondent / defence)" },
+  { id: "gallery", label: "Gallery" },
+  { id: "client", label: "Client" },
+  { id: "table", label: "Table (meeting)" },
+] as const;
+export type RoomMicPosition = (typeof ROOM_MIC_POSITIONS)[number]["id"];
+
+export function roomMicPositionLabel(position: string): string {
+  return ROOM_MIC_POSITIONS.find((item) => item.id === position)?.label ?? position.replace(/_/g, " ");
+}
+
+export interface RoomMic {
+  nonce: string;
+  track: string;
+  position: RoomMicPosition;
+  position_label: string;
+  label: string | null;
+  created_at: number;
+  expires_at: number;
+  join_url: string;
+  revoked: boolean;
+  uploaded?: boolean;
+  presence?: { online?: boolean; state?: string; segments?: number; last_seen_ms?: number };
+  qr_svg?: string;
+}
+
+export interface RoomMicList {
+  state: "recording" | "stopped";
+  mics: RoomMic[];
+}
+
+function roomMicPath(sessionId: string, rest = "") {
+  return `${productionAuthEnabled ? "/production" : "/sessions"}/${sessionId}/room-mics${rest}`;
+}
+
+/** Owner side: hand out room-mic QR codes, watch them, stop or revoke them. */
+export const roomMicApi = {
+  /** preset / roomMode: the primary's settings, so the room mic records the same way. */
+  create: (sessionId: string, position: RoomMicPosition, options: { preset?: string | null | undefined; roomMode?: string | null | undefined; label?: string } = {}) =>
+    request<RoomMic>(roomMicPath(sessionId), {
+      method: "POST",
+      body: JSON.stringify({
+        position,
+        label: options.label || null,
+        preset: options.preset ?? null,
+        room_mode: options.roomMode ?? null,
+        join_base: window.location.origin,
+      }),
+      ...(productionAuthEnabled ? { headers: productionSessionHeaders(true) } : {}),
+    }),
+  list: (sessionId: string) =>
+    request<RoomMicList>(roomMicPath(sessionId), productionAuthEnabled ? { headers: productionSessionHeaders() } : undefined),
+  qr: (sessionId: string, nonce: string) =>
+    request<RoomMic>(roomMicPath(sessionId, `/${nonce}/qr`), productionAuthEnabled ? { headers: productionSessionHeaders() } : undefined),
+  stop: (sessionId: string) =>
+    request<{ state: string }>(roomMicPath(sessionId, "/stop"), {
+      method: "POST",
+      ...(productionAuthEnabled ? { headers: productionSessionHeaders(true) } : {}),
+    }),
+  revoke: (sessionId: string, nonce: string) =>
+    request<{ revoked: string }>(roomMicPath(sessionId, `/${nonce}`), {
+      method: "DELETE",
+      ...(productionAuthEnabled ? { headers: productionSessionHeaders(true) } : {}),
+    }),
+};
+
+export interface JoinInfo {
+  session_title: string;
+  position: RoomMicPosition;
+  position_label: string;
+  track: string;
+  state: "recording" | "stopped";
+  uploaded: boolean;
+  preset: "data_saver" | "standard" | "court_record";
+  room_mode: "courtroom" | "chambers" | "meeting" | "virtual";
+  expires_at: number;
+  server_time_ms: number;
+}
+
+const joinPath = (token: string, rest = "") => `/join/${encodeURIComponent(token)}${rest}`;
+
+/** Room-mic side: everything is authorised by the signed token in the QR link alone. */
+export const joinApi = {
+  serverTime: async () => (await request<{ server_time_ms: number }>("/join/time")).server_time_ms,
+  /** status tells the owner's list whether this phone is ready or recording. */
+  info: (token: string, status?: "ready" | "recording" | "uploading") =>
+    request<JoinInfo>(joinPath(token, status ? `?status=${status}` : "")),
+  /** A RecordingApi for the uploader; sessionId/track come from the token, not the caller. */
+  recording: (token: string) => ({
+    uploadSegment: (_sessionId: string, _track: string, index: number, data: Blob, sha256: string) =>
+      request<{ index: number; bytes: number; duplicate: boolean }>(joinPath(token, `/segments/${index}`), {
+        method: "PUT",
+        body: data,
+        headers: { "Content-Type": "application/octet-stream", "X-Content-SHA256": sha256 },
+      }),
+    receivedSegments: async () => (await request<{ received: number[] }>(joinPath(token, "/segments"))).received,
+    complete: (_sessionId: string, _track: string, manifest: object) =>
+      request<{ track: string }>(joinPath(token, "/complete"), { method: "POST", body: JSON.stringify(manifest) }),
+  }),
+};
 
 export function websocketUrl(sessionId: string) {
   const context = productionAuthEnabled ? loadProductionTenancy() : null;

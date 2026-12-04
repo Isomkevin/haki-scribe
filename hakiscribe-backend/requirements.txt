@@ -8,3 +8,9 @@ supabase>=2.7
 httpx>=0.27
 psycopg[binary]>=3.2
 boto3>=1.34
+# Record pass (Phase 2): decode any recording, CPU speaker diarization (no torch).
+numpy>=1.26
+imageio-ffmpeg>=0.5
+sherpa-onnx>=1.10
+# Room mics by QR (Phase 4): QR codes as SVG, pure Python.
+segno>=1.6

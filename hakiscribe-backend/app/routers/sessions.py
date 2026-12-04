@@ -1,10 +1,13 @@
 import uuid
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from typing import Optional
 
 from app.models.schemas import (
     FlagCreate,
+    RecordingManifest,
+    RecordPassRequest,
     FlaggedMoment,
     SegmentRedactRequest,
     Session,
@@ -15,7 +18,7 @@ from app.models.schemas import (
     SpeakerRelabelRequest,
     TranscriptSegment,
 )
-from app.services import demo_library, storage, transcription, workspace
+from app.services import demo_library, record_pass_jobs, session_recordings, storage, transcription, workspace
 
 router = APIRouter()
 
@@ -199,3 +202,146 @@ def redact_segment(session_id: uuid.UUID, segment_id: uuid.UUID, payload: Segmen
         raise HTTPException(status_code=404, detail="Segment not found")
     return segment
 
+
+
+# ---------------------------------------------------------------------------
+# Durable session recordings (capture protocol v2)
+# The device uploads hashed segments while/after recording; resumable.
+# ---------------------------------------------------------------------------
+
+
+def _require_session(session_id: uuid.UUID):
+    detail = storage.get_session(session_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return detail
+
+
+@router.put("/{session_id}/recording/{track}/segments/{index}")
+async def upload_recording_segment(
+    session_id: uuid.UUID,
+    track: str,
+    index: int,
+    request: Request,
+    x_content_sha256: str = Header(..., alias="X-Content-SHA256"),
+):
+    _require_session(session_id)
+    data = await request.body()
+    try:
+        return session_recordings.save_segment(session_id, track, index, data, x_content_sha256)
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/recording/{track}/segments")
+def list_recording_segments(session_id: uuid.UUID, track: str):
+    _require_session(session_id)
+    try:
+        return {"track": track, "received": session_recordings.received_segments(session_id, track)}
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{session_id}/recording/{track}/complete", response_model=Session)
+def complete_recording(session_id: uuid.UUID, track: str, manifest: RecordingManifest):
+    detail = _require_session(session_id)
+    try:
+        stored = session_recordings.complete(session_id, track, manifest.model_dump(mode="json"))
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    capture = session_recordings.merge_capture(detail.capture, track, manifest.model_dump(mode="json"), stored)
+    updated = storage.update_session_fields(session_id, capture=capture)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return updated
+
+
+@router.get("/{session_id}/recording/{track}")
+def download_recording(session_id: uuid.UUID, track: str = "primary"):
+    _require_session(session_id)
+    try:
+        detail = storage.get_session(session_id)
+        path = session_recordings.available_recording(session_id, track, detail.capture if detail else None)
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="No completed recording for this track")
+    media = session_recordings.MEDIA_TYPES
+    return FileResponse(path, media_type=media.get(path.suffix.lstrip("."), "application/octet-stream"), filename=f"{session_id}-{track}{path.suffix}")
+
+
+# ---------------------------------------------------------------------------
+# Record pass: full verified recording → record transcript with speakers.
+# ---------------------------------------------------------------------------
+
+
+class _WorkspaceRecordPass:
+    # The in-memory workspace store is not thread-safe: write on the event loop.
+    threadsafe = False
+
+    def __init__(self, session_id: uuid.UUID):
+        self.session_id = session_id
+
+    def recording_path(self, track: str):
+        detail = storage.get_session(self.session_id)
+        return session_recordings.available_recording(self.session_id, track, detail.capture if detail else None)
+
+    def context(self) -> dict:
+        detail = storage.get_session(self.session_id)
+        return record_pass_jobs.capture_context(detail.capture if detail else None, detail.language_hint if detail else None)
+
+    def get_state(self):
+        detail = storage.get_session(self.session_id)
+        return detail.record_pass if detail else None
+
+    def save_state(self, state: dict) -> None:
+        storage.update_session_fields(self.session_id, record_pass=state)
+
+    def write_transcript(self, segments: list[TranscriptSegment]) -> None:
+        storage.replace_transcript(self.session_id, segments)
+        storage.update_session_status(self.session_id, SessionStatus.ready)
+
+    def audit(self, event: str, meta: dict) -> None:
+        import logging
+
+        logging.getLogger(__name__).info("%s session=%s %s", event, self.session_id, meta)
+
+
+@router.post("/{session_id}/record-pass", status_code=202)
+async def start_record_pass(session_id: uuid.UUID, payload: Optional[RecordPassRequest] = None):
+    _require_session(session_id)
+    try:
+        return record_pass_jobs.start(_WorkspaceRecordPass(session_id), track=(payload.track if payload else "primary"))
+    except record_pass_jobs.AlreadyRunning as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/record-pass")
+def record_pass_status(session_id: uuid.UUID):
+    _require_session(session_id)
+    return record_pass_jobs.current_state(_WorkspaceRecordPass(session_id)) or {"state": "none"}
+
+
+@router.get("/{session_id}/recording/{track}/clip")
+def recording_clip(session_id: uuid.UUID, track: str, start_ms: int = Query(..., ge=0), end_ms: int = Query(..., ge=0)):
+    """A few seconds of the kept recording, e.g. to hear a speaker before naming them."""
+    from fastapi import Response
+
+    from app.services import audio_decode
+
+    detail = _require_session(session_id)
+    try:
+        path = session_recordings.available_recording(session_id, track, detail.capture)
+    except session_recordings.RecordingError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="No completed recording for this track")
+    try:
+        data = audio_decode.clip_wav(path, start_ms, end_ms)
+    except audio_decode.DecodeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return Response(content=data, media_type="audio/wav", headers={"Cache-Control": "private, max-age=300"})

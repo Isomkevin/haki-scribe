@@ -55,6 +55,14 @@ import { ConnectorsSection } from "./connectors";
 import { InstallAppButton } from "./pwa-register";
 import { PageShell, SourceIcon, StatusBadge, WorkspaceFooter } from "./shell";
 import { TrustLine } from "./brand";
+import {
+  RECORDING_PRESET_IDS,
+  RECORDING_PRESETS,
+  ROOM_MODE_IDS,
+  ROOM_MODES,
+  type RecordingPreset,
+  type RoomMode,
+} from "@/lib/capture/presets";
 
 const NAV: { id: SettingsSection; label: string; icon: ComponentType<{ className?: string }> }[] = [
   { id: "profile", label: "Profile", icon: UserRound },
@@ -630,6 +638,43 @@ function WorkspaceSection() {
           >
             <option value="mic">Microphone</option>
             <option value="omi">Omi wearable</option>
+          </select>
+        </Field>
+        <Field label="Usual recording room" htmlFor="default-room">
+          <select
+            id="default-room"
+            value={settings.workspace.captureRoomMode}
+            onChange={(event) => {
+              const captureRoomMode = event.target.value as RoomMode;
+              commit({ ...settings, workspace: { ...settings.workspace, captureRoomMode } });
+              toast.success("Default room updated.");
+            }}
+            className="mt-2 h-11 w-full rounded-md border border-input bg-background px-3 text-sm outline-none focus:ring-1 focus:ring-ring"
+          >
+            {ROOM_MODE_IDS.map((id) => (
+              <option key={id} value={id}>
+                {ROOM_MODES[id].label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Recording quality" htmlFor="default-quality">
+          <select
+            id="default-quality"
+            value={settings.workspace.capturePreset}
+            onChange={(event) => {
+              const capturePreset = event.target.value as RecordingPreset | "auto";
+              commit({ ...settings, workspace: { ...settings.workspace, capturePreset } });
+              toast.success("Recording quality updated.");
+            }}
+            className="mt-2 h-11 w-full rounded-md border border-input bg-background px-3 text-sm outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="auto">Match the room (Courtroom → Court record)</option>
+            {RECORDING_PRESET_IDS.map((id) => (
+              <option key={id} value={id}>
+                {RECORDING_PRESETS[id].label} · ~{RECORDING_PRESETS[id].approxMbPerHour} MB/hour
+              </option>
+            ))}
           </select>
         </Field>
       </div>
