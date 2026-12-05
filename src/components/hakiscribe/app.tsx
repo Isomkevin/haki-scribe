@@ -148,6 +148,8 @@ import {
   WorkspaceFooter,
 } from "./shell";
 
+const CALL_LOST_TOAST = "call-audio-lost";
+
 const actionIcons: Record<ActionType, ComponentType<{ className?: string }>> = {
   draft_document: FileText,
   calendar_event: CalendarDays,
@@ -436,7 +438,7 @@ export function LandingPage() {
     {
       icon: Mic,
       title: "Capture without disruption",
-      copy: "Record by microphone or Omi while hands-free flags preserve dates, admissions, and commitments in the moment.",
+      copy: "Record by microphone, Omi, or a Teams, Zoom or Meet call on this laptop while hands-free flags preserve dates, admissions, and commitments in the moment.",
     },
     {
       icon: LockKeyhole,
@@ -1576,6 +1578,7 @@ function RecordingScreen({
       stopping.current = true;
       void engine?.dispose();
       void callEngine.current?.dispose();
+      toast.dismiss(CALL_LOST_TOAST);
       stopStream(sharedCall.current?.stream);
     },
     [engine],
@@ -1590,6 +1593,7 @@ function RecordingScreen({
       engine.mixIn(null);
       setCallState("lost");
       toast.warning("Call audio stopped being shared. Your microphone is still recording. Share the call again to continue.", {
+        id: CALL_LOST_TOAST,
         duration: Infinity,
         action: { label: "OK", onClick: () => undefined },
       });
@@ -1625,6 +1629,7 @@ function RecordingScreen({
       stopStream(previous?.stream);
       setCallLabel(source.label);
       setCallState("live");
+      toast.dismiss(CALL_LOST_TOAST);
       toast.success("Call audio is being recorded again. The missing time is marked.");
     } catch (caught) {
       if (!(caught instanceof CallAudioError && caught.reason === "cancelled"))
@@ -1754,6 +1759,7 @@ function RecordingScreen({
     // Drains live captions and writes the last kept segment before returning.
     const kept = engine ? await engine.stop().catch(() => null) : null;
     callStopping.current = true;
+    toast.dismiss(CALL_LOST_TOAST);
     const callKept = callEngine.current ? await callEngine.current.stop().catch(() => null) : null;
     stopStream(sharedCall.current?.stream);
     if (kept) notifyCaptureChanged();

@@ -63,4 +63,10 @@ python call_capture_flow.py mic_pad.wav          # the advocate at the laptop as
 ```
 13 checks: notice step, sharing, the separate call track, stop sharing → gap + share again,
 consent and source stored, remote voices transcribed from the call track.
+The last two checks read the words, so run the API with a real speech model, not the
+scripted `fake_backend` (whose fixed lines cannot tell the advocate from the call).
+
+**Clean state:** the API keeps sessions and connector settings in `data/` next to where it
+runs. Start each run with `HAKISCRIBE_STORE=/tmp/e2e/store.json` (a new folder), or the
+full-app test's *Standalone* check sees the previous run's connections.
 

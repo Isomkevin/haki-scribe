@@ -244,8 +244,8 @@ export class WebCaptureEngine {
         if (this.stream !== stream) return; // replaced already
         // No audio until the person shares again: pause the graph so the missing time is a
         // real gap in this track (as with a locked phone), and alignment stays exact.
-        this.recordGapStart("call audio sharing stopped");
         this.awaitingSource = true;
+        this.recordGapStart("call audio sharing stopped");
         void this.context?.suspend().catch(() => undefined);
         this.onSourceEnded?.();
         return;
@@ -402,6 +402,7 @@ export class WebCaptureEngine {
     if (!recording) return null;
     if (this.watchdog) clearInterval(this.watchdog);
     this.watchdog = null;
+    this.awaitingSource = false; // stopping ends any gap still waiting for the call
     if (this.gapStartedAt !== null) this.recordGapEnd();
     if (this.recorder && this.recorder.state !== "inactive") {
       await new Promise<void>((resolve) => {
@@ -553,6 +554,8 @@ export class WebCaptureEngine {
 
   private recordGapEnd() {
     if (!this.recording || this.gapStartedAt === null) return;
+    // Waiting for the call to be shared again: audio still in flight must not close the gap.
+    if (this.awaitingSource) return;
     const gap: CaptureGap = {
       from_ms: this.gapStartedAt - this.startedAt,
       to_ms: Date.now() - this.startedAt,

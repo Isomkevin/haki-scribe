@@ -23,6 +23,7 @@ Built as the listening instrument of [HakiChain](https://hakichain.com). Live ap
 | --- | --- |
 | Mic capture + live captions | Browser MediaRecorder → WebSocket `/sessions/{id}/stream` |
 | Omi Miniapp / webhook | Wearable transcript ingestion + uid pairing |
+| Virtual hearings & calls | Record a Teams, Zoom or Google Meet call from this laptop (desktop Chrome/Edge): recording notice first, call kept as its own track beside the mic, no bot joins. [Details](./docs/engineering/hakiscribe-audio-capture/README.md#16-virtual-meetings-capture-the-call-from-this-computer-4-dec-2026) |
 | Flag / speakers / privilege | No-look flags; name speakers; redact before AI |
 | Action Tray | Detect → select → generate (draft, calendar+.ics, matter, CRM, time, note) |
 | AI compute | Nebius Token Factory + NVIDIA Nemotron when connected; OpenRouter / other providers selectable |

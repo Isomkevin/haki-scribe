@@ -8,6 +8,10 @@ app: notice step, mixing, the separate call track, sharing stopping, upload, rec
 
   python serve_call.py <folder with call.wav>   # CORS, port 8200
   python call_capture_flow.py mic_pad.wav
+
+The API on :8000 must use a real speech model (e.g. on-device Whisper): two checks read the
+transcript to tell the advocate's lines from the call's. Start it with a fresh
+HAKISCRIBE_STORE so earlier runs don't leak in.
 """
 import asyncio, json, os, re, sys, time, urllib.request
 from playwright.async_api import async_playwright

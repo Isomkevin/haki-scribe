@@ -14,6 +14,7 @@
 - [x] Add live connector status checks, search and filters, the Groq connector, and plain-language sign-in failure and token-expiry guidance.
 - [x] Add multi-thread AI chat per session, and an Omi setup page with pairing steps, conversation import and live-transcript routing.
 - [x] Add grid/list view and expandable Show more / Show less details to the Connectors page.
+- [x] Record virtual hearings and calls (Teams, Zoom, Google Meet) from this laptop: recording-notice step, separate call track beside the mic, gap marking and *Share the call again*; browser E2E 13/13.
 - [x] Make the repository dual-deployable on Lovable and Vercel: verified a Vercel-preset (Build Output API) build locally and documented setup in [DEPLOYMENT.md](./DEPLOYMENT.md).
 
 ## External setup

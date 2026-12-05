@@ -23,6 +23,7 @@ Its central promise is that a recording is not the end product. HakiScribe conve
 
 - Records audio in the browser and streams chunks to the FastAPI backend through WebSockets.
 - Accepts Omi Miniapp pairing and legacy transcript-webhook flows.
+- **Records virtual hearings and calls from this laptop.** In a *Virtual hearing* room, the person first confirms why recording is allowed (everyone on the call knows, or the court has given leave) and can copy a ready-made notice into the meeting chat. They then share the Teams, Zoom or Google Meet tab with its audio. HakiScribe keeps the call as its own track beside the microphone and transcribes remote speakers from the call and the person at the laptop from the mic. If sharing stops, the mic keeps recording, the gap is marked, and *Share the call again* resumes it. The reason given is stored with the recording. Desktop Chrome and Edge only; no bot joins the meeting and nothing is installed.
 - Supports English, Kiswahili, and configured African code-switching modes.
 - Uses OpenRouter Whisper by default for live captions; Groq Whisper, direct OpenAI Whisper, and Intron Sahara can be selected where their credentials are configured.
 - Supports Intron Sahara legal/court-hearing refinement after recording for multilingual and code-switch sessions.
@@ -112,7 +113,7 @@ These flows are in the codebase but need workspace-owner configuration before th
 ### Highest-priority production work
 
 1. **Multi-tenant security and per-lawyer vaults.** Signed-in users currently share one workspace/case library. Production must isolate firms, lawyers, clients, permissions, and records.
-2. **Recording-consent workflow.** Add an explicit in-product confirmation that all participants consented to recording, with jurisdiction-aware policy and an audit trail.
+2. **Recording-consent workflow.** Virtual-call capture already requires a stated basis (everyone informed, or court leave) and stores it with the recording. Still to do: the same confirmation for in-room and Omi capture, jurisdiction-aware policy, and an auditable consent log.
 3. **Retention, deletion, and data-governance controls.** Define retention periods, deletion/export workflows, processor agreements, and data-residency decisions.
 4. **Production-grade identity and access management.** Add account lifecycle management, password/security controls, role-based access, session hardening, audit logs, and secure secret rotation.
 5. **Robust matter matching.** Replace case-insensitive substring matching with reviewed, explainable entity and matter resolution.
@@ -138,6 +139,7 @@ These flows are in the codebase but need workspace-owner configuration before th
 ## Explicit non-goals today
 
 - Automatic voice-identity recognition is not a current feature.
+- A meeting bot that joins Teams, Zoom or Meet by itself is not built yet; calls are captured from the participant's own browser. Phones and tablets cannot capture another app's call audio.
 - Raw-audio ingestion from Omi is not planned when using the transcript-webhook path.
 - The product is not yet a full multi-tenant practice-management system.
 - It does not automatically send legal advice or client-facing substantive work.
